@@ -1,7 +1,7 @@
 """SQLite persistence, explicit mode separation and transactional snapshot ingestion."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -113,10 +113,14 @@ class Database:
 
     def open(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA trusted_schema=OFF")
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=10000")
+            conn.execute("PRAGMA trusted_schema=OFF")
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     @contextmanager
@@ -166,13 +170,8 @@ class Database:
                            ((key, name, json_write(rules)) for key, (name, rules) in PRESETS.items()))
 
     def backup(self, destination: Path) -> None:
-        source = self.open()
-        target = sqlite3.connect(destination)
-        try:
+        with closing(self.open()) as source, closing(sqlite3.connect(destination)) as target:
             source.backup(target)
-        finally:
-            source.close()
-            target.close()
 
 
 def catalog_item(conn: sqlite3.Connection, server: str, item_id: str) -> dict:

@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from tempfile import TemporaryDirectory
 import csv
@@ -215,14 +216,14 @@ class PaperTests(unittest.TestCase):
     def test_concurrent_balance_never_overspends(self):
         with TemporaryDirectory() as td:
             file = td + "/ledger.sqlite"
-            with sqlite3.connect(file) as db:
+            with closing(sqlite3.connect(file)) as db:
                 engine = PaperTrading(db)
                 engine.migrate()
                 pid = engine.create_portfolio("race", 100, fee_bps=0, now=NOW)["id"]
             gate = threading.Barrier(2)
 
             def attempt(item):
-                with sqlite3.connect(file, timeout=4) as db:
+                with closing(sqlite3.connect(file, timeout=4)) as db:
                     gate.wait(timeout=2)
                     try:
                         PaperTrading(db).buy(pid, item_id=item, server="Phoenix", price=80, now=NOW)
@@ -232,7 +233,7 @@ class PaperTests(unittest.TestCase):
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 self.assertCountEqual(pool.map(attempt, ["one", "two"]), ["filled", "insufficient"])
-            with sqlite3.connect(file) as db:
+            with closing(sqlite3.connect(file)) as db:
                 self.assertEqual(PaperTrading(db).get_portfolio(pid)["balance"], 20)
 
 

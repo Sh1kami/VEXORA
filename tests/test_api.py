@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -156,10 +157,12 @@ class APISmoke(unittest.TestCase):
         self.assertEqual(backup.status_code, 200)
         copy = self.path.with_name("backup.sqlite3")
         copy.write_bytes(backup.content)
-        with sqlite3.connect(copy) as sqlite:
+        with closing(sqlite3.connect(copy)) as sqlite:
             self.assertEqual(sqlite.execute("PRAGMA quick_check").fetchone()[0], "ok")
         with client(Config(copy, start_monitor=False)) as restored:
             self.assertEqual(restored.get(pref).json()["balance"], 955_200)
+        # Windows does not allow deleting an open SQLite file.
+        copy.unlink()
         with client(self.cfg) as restarted:
             self.assertEqual(restarted.get(pref).json()["history"][0]["side"], "sell")
 

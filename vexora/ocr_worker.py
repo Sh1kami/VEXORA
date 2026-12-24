@@ -22,6 +22,8 @@ MODEL_PINS={
 MAX_WORKER_IMAGE=20*1024*1024
 MAX_PIXELS=16_000_000
 MAX_TEXT=40_000
+WORKER_FAILURE_STAGES=frozenset({"session","models","dll_directory","import_engine",
+                                 "initialize_engine","validate_image","recognize","write_result"})
 
 
 def model_directory() -> Path:
@@ -53,46 +55,74 @@ def _regular(path: Path, directory=False) -> bool:
 
 
 def run_worker(mode: str, supplied: Path) -> int:
+    output=None
+    dll_handle=None
+    stage="session"
     try:
         if mode not in {"probe","recognize"} or not supplied.is_absolute() or not _regular(supplied,True):
             return 3
         session=supplied.resolve(strict=True)
         if session.parent!=Path(tempfile.gettempdir()).resolve() or not re.fullmatch(r"vexora-ocr-worker-[a-zA-Z0-9_-]+",session.name):
             return 3
-        output=session/"output.json"
-        if os.path.lexists(output):
+        candidate=session/"output.json"
+        if os.path.lexists(candidate):
             return 3
+        output=candidate
+        stage="models"
         directory=verified_models()
-        # The official pinned binary wheel ships the native runtime. Importing
-        # it only in this process avoids loading an OCR DLL into the core.
+        # The wheel uses delvewheel's hashed DLL names. Explicitly register
+        # only the bundled directory; never look for DLLs in the current
+        # directory, PATH, or user-supplied locations.
+        stage="dll_directory"
+        if os.name=="nt" and getattr(sys,"frozen",False):
+            libs=Path(sys._MEIPASS)/"tesserocr.libs"
+            if not libs.is_dir():
+                raise RuntimeError("OCR libraries unavailable")
+            dll_handle=os.add_dll_directory(str(libs))
+        stage="import_engine"
         import tesserocr
         result={"engine":"bundled-tesseract","languages":["rus","eng"]}
+        stage="initialize_engine"
         with tesserocr.PyTessBaseAPI(path=str(directory),lang="rus+eng",
                  psm=tesserocr.PSM.SINGLE_BLOCK,oem=tesserocr.OEM.LSTM_ONLY) as api:
             if mode=="recognize":
+                stage="validate_image"
                 from PIL import Image
                 image=session/"input.png"
                 if not _regular(image) or image.stat().st_size>MAX_WORKER_IMAGE:
-                    return 3
+                    raise ValueError("Invalid local image")
                 with Image.open(image) as bitmap:
                     if (bitmap.format!="PNG" or bitmap.mode!="L" or
                         bitmap.width*bitmap.height>MAX_PIXELS or bitmap.width>6000 or bitmap.height>6000):
-                        return 3
+                        raise ValueError("Invalid local image")
                     api.SetImage(bitmap)
+                    stage="recognize"
                     # Engine-internal limit in addition to the parent's hard
                     # subprocess deadline. Never retry GetUTF8Text after timeout.
                     if not api.Recognize(timeout=18000):
-                        return 4
+                        raise TimeoutError("OCR deadline")
                     text=api.GetUTF8Text().replace("\f","\n")
                     if len(text)>MAX_TEXT:
-                        return 4
+                        raise ValueError("OCR output limit")
                     result["text"]=text
+        stage="write_result"
         with output.open("x",encoding="utf-8") as stream:
             json.dump(result,stream,ensure_ascii=False,separators=(",",":"))
         return 0
     except Exception:
-        # No arbitrary exception text, OCR results, environment or paths.
-        return 3
+        # A fixed stage only; never raw exception text, environment, paths,
+        # images, OCR results or tokens. Write only to the verified session.
+        if output is not None:
+            try:
+                with output.open("x",encoding="utf-8") as stream:
+                    json.dump({"worker_error":stage},stream,separators=(",",":"))
+            except OSError:
+                pass
+        return 4 if stage=="recognize" else 3
+    finally:
+        if dll_handle is not None:
+            try:dll_handle.close()
+            except OSError:pass
 
 
 if __name__=="__main__":

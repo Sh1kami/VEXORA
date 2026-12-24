@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sqlite3
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ from fastapi.testclient import TestClient
 from vexora.app import create_app
 from vexora.config import Config
 from vexora.db import DataError
-from vexora.ocr_import import parse_text,text_fingerprint,capability,_image_bytes,recognize_image,_ocr_environment,_worker_environment,_portable_worker,preview as ocr_preview
+from vexora.ocr_import import parse_text,text_fingerprint,capability,_image_bytes,recognize_image,_ocr_environment,_worker_environment,_portable_worker,PortableOcrError,preview as ocr_preview
 
 
 def client(config,remote=False,host="localhost"):
@@ -54,6 +55,25 @@ class ParseTests(unittest.TestCase):
                 self.assertNotIn(forbidden,env)
                 self.assertNotIn(forbidden,_worker_environment())
 
+    def test_frozen_worker_uses_clean_documented_pyinstaller_reset(self):
+        with patch.object(sys,"frozen",True,create=True),patch.dict("os.environ",{
+            "_PYI_ARCHIVE_FILE":"stale-archive","_PYI_PARENT_PROCESS_LEVEL":"2",
+            "_PYI_APPLICATION_HOME_DIR":"stale-extraction","VEXORA_API_TOKEN":"private-token"}):
+            env=_worker_environment()
+            self.assertEqual(env["PYINSTALLER_RESET_ENVIRONMENT"],"1")
+            self.assertNotIn("VEXORA_API_TOKEN",env)
+            self.assertFalse(any(key.startswith("_PYI_") for key in env))
+
+    def test_worker_failure_reports_only_fixed_stage(self):
+        from vexora.ocr_worker import run_worker
+        with TemporaryDirectory(prefix="vexora-ocr-worker-") as folder,patch(
+                   "vexora.ocr_worker.verified_models",side_effect=RuntimeError("must-not-leak")):
+            code=run_worker("probe",Path(folder))
+            self.assertEqual(code,3)
+            result=(Path(folder)/"output.json").read_text()
+            self.assertEqual(json.loads(result),{"worker_error":"models"})
+            self.assertNotIn("must-not-leak",result)
+
     def test_portable_worker_rejects_nonlocal_temp_before_image_write(self):
         with patch("vexora.ocr_import._local_path",return_value=False),patch("vexora.ocr_import.tempfile.TemporaryDirectory") as directory:
             with self.assertRaises(DataError):
@@ -74,7 +94,8 @@ class ParseTests(unittest.TestCase):
                 return 1
             def kill(self):self.stopped=True
         with patch("vexora.ocr_import.subprocess.Popen",TimedOut),patch("vexora.ocr_import.subprocess.run"):
-            with self.assertRaises(DataError):_portable_worker("recognize",b"synthetic")
+            with self.assertRaises(PortableOcrError) as failure:_portable_worker("recognize",b"synthetic")
+        self.assertEqual(failure.exception.code,"worker_timeout")
         self.assertEqual(len(sessions),1)
         self.assertFalse(sessions[0].exists())
 

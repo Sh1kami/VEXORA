@@ -104,7 +104,7 @@ function Invoke-BundleEmbeddedSmokeTest {
     $handler.UseProxy = $false
     $handler.AllowAutoRedirect = $false
     $http = [Net.Http.HttpClient]::new($handler)
-    $http.Timeout = [TimeSpan]::FromSeconds(45)
+    $http.Timeout = [TimeSpan]::FromSeconds(65)
     $statusUri = [Uri]::new($base, 'api/status')
     $unauthorized = $http.GetAsync($statusUri).GetAwaiter().GetResult()
     try {
@@ -155,14 +155,30 @@ function Invoke-BundleEmbeddedSmokeTest {
         }
         $res=$http.SendAsync($req).GetAwaiter().GetResult()
         try {
-          if ([int]$res.StatusCode -ne $Expected) { throw 'Bundled OCR API smoke failed.' }
           $raw=$res.Content.ReadAsStringAsync().GetAwaiter().GetResult()
           if ($raw.Contains($token)) { throw 'Bundled OCR response contained a bearer credential.' }
+          if ([int]$res.StatusCode -ne $Expected) {
+            $safeCode='unavailable'
+            try {
+              $detail=($raw | ConvertFrom-Json -AsHashtable).detail
+              if ($detail -is [string] -and $detail -match '\[(worker_(?:timeout|exit|import_engine|initialize_engine|models|dll_directory|validate_image|recognize|write_result|output|launch|unavailable)|models_missing|pillow_missing|temp_not_local|temp_unavailable)\]$') {
+                $safeCode=$Matches[1]
+              }
+            } catch {}
+            Write-Host ("Bundled OCR API failure: HTTP " + [int]$res.StatusCode + "; status=" + $safeCode)
+            throw 'Bundled OCR API smoke failed.'
+          }
           return ($raw | ConvertFrom-Json -AsHashtable)
         } finally {$res.Dispose()}
       } finally {$req.Dispose()}
     }
     $caps=Invoke-OcrApi 'api/ocr/capabilities'
+    # Whitelisted probe status only, never a screenshot, recognition text,
+    # token, process arguments or arbitrary exception message.
+    Write-Host ('Bundled OCR capability: ' + (@{
+      image=$caps.image; engine=$caps.engine; languages=$caps.languages
+      status=$caps.bundled_status; exitCode=$caps.bundled_exit_code
+    } | ConvertTo-Json -Compress))
     if (-not $caps.image -or $caps.engine -cne 'bundled-tesseract' -or
         -not ($caps.languages -contains 'rus') -or -not ($caps.languages -contains 'eng')) {
       throw 'Packaged EXE lacks verified offline Russian/English OCR.'
@@ -171,6 +187,10 @@ function Invoke-BundleEmbeddedSmokeTest {
     & python (Join-Path $PSScriptRoot 'Make-OcrFixture.py') $fixture
     if ($LASTEXITCODE -ne 0) { throw 'Synthetic OCR image could not be created.' }
     $capture=Invoke-OcrApi 'api/ocr/preview' @{server='Phoenix';image_base64=[Convert]::ToBase64String([IO.File]::ReadAllBytes($fixture))}
+    Write-Host ('Bundled OCR synthetic preview summary: ' + (@{
+      engine=$capture.engine;mode=$capture.mode;candidateCount=$capture.candidates.Count
+      expectedMatches=@($capture.candidates | Where-Object {($_.name -ceq 'Бронежилет' -and $_.price -eq 12000) -or ($_.name -ceq 'Кроссовки' -and $_.price -eq 250000)}).Count
+    } | ConvertTo-Json -Compress))
     if ($capture.engine -cne 'bundled-tesseract' -or $capture.mode -cne 'screenshot' -or
         $capture.candidates.Count -ne 2 -or
         @($capture.candidates | Where-Object {$_.name -ceq 'Бронежилет' -and $_.price -eq 12000}).Count -ne 1 -or
@@ -246,7 +266,7 @@ try {
     '--paths',$Root,'--icon',$Icon,
     '--collect-data','webview','--collect-submodules','uvicorn','--collect-submodules','vexora',
     '--hidden-import','pystray._win32','--collect-data','tzdata',
-    '--hidden-import','tesserocr','--additional-hooks-dir',(Join-Path $Root 'desktop/pyinstaller-hooks'),
+    '--hidden-import','tesserocr','--hidden-import','tesserocr.tesserocr','--additional-hooks-dir',(Join-Path $Root 'desktop/pyinstaller-hooks'),
     '--add-data',"$(Join-Path $Root 'build/ocr-data/runtime');vexora-ocr-data",
     '--add-data',"$(Join-Path $Root 'ui\dist');ui/dist",
     '--add-data',"$(Join-Path $Root 'vexora\migrations');vexora/migrations",
@@ -293,6 +313,8 @@ try {
     $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
     Invoke-BundleSmokeTest -Exe $smokeExe -WorkingDirectory $smokeCwd -TimeoutMs 180000
     Write-Host "Single-file release executable passed isolated launch and core/UI smoke test."
+    & python (Join-Path $PSScriptRoot 'Probe-PackagedOCR.py') $smokeExe
+    if ($LASTEXITCODE -ne 0) { throw 'Direct packaged OCR probe or archive preflight failed.' }
     Invoke-BundleEmbeddedSmokeTest -Exe $smokeExe -SessionRoot (Join-Path $smokeRoot 'embedded') -TimeoutMs 180000
   } finally {
     foreach ($key in $envNames) {

@@ -25,7 +25,7 @@ import unicodedata
 
 from .db import DataError, catalog_item, ingest, utc_now
 from .providers import MONEY_MAX, normalize_records
-from .ocr_worker import model_directory, MAX_WORKER_IMAGE
+from .ocr_worker import model_directory, MAX_WORKER_IMAGE, WORKER_FAILURE_STAGES
 
 MAX_IMAGE_BYTES = 3 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16_000_000
@@ -248,21 +248,28 @@ def _engine() -> tuple[Path | None, list[str]]:
     return None,[]
 
 
+class PortableOcrError(DataError):
+    """Safe fixed code for package diagnostics, with no input/path details."""
+    def __init__(self,code:str,exit_code:int|None=None):
+        super().__init__("Встроенное распознавание недоступно. Попробуйте текст.")
+        self.code=code
+        self.exit_code=exit_code
+
+
 def _worker_environment() -> dict:
     env=_ocr_environment(Path(sys.executable))
-    # Use only PyInstaller's own controlled process metadata so a child of a
-    # running onefile bundle reuses its existing extraction, not a new install.
-    # Never carry over VEXORA credentials or other arbitrary environment.
+    # Use the documented independent-instance launch mode instead of
+    # forwarding PyInstaller's private _PYI_* process-level state. The new
+    # worker extracts its own verified bundle and cannot inherit stale paths.
     if getattr(sys,"frozen",False):
-        for key in ("_PYI_ARCHIVE_FILE","_PYI_PARENT_PROCESS_LEVEL","_PYI_APPLICATION_HOME_DIR","_PYI_SPLASH_IPC"):
-            if key in os.environ:env[key]=os.environ[key]
+        env["PYINSTALLER_RESET_ENVIRONMENT"]="1"
     # Parent and worker must agree on the private temporary parent directory.
     temporary=tempfile.gettempdir()
     if os.name=="nt":
         env["TEMP"]=temporary;env["TMP"]=temporary
     else:
         env["TMPDIR"]=temporary
-    env.pop("TESSDATA_PREFIX",None)  # bundled worker uses its exact pinned path
+    env.pop("TESSDATA_PREFIX",None)
     return env
 
 
@@ -285,20 +292,17 @@ def _kill_worker(process: subprocess.Popen) -> None:
 
 def _portable_worker(mode: str,image: bytes|None=None) -> dict:
     if mode not in {"probe","recognize"} or (image is None)!=(mode=="probe"):
-        raise DataError("Некорректный запрос локального OCR.")
+        raise PortableOcrError("invalid_request")
     if image is not None and len(image)>MAX_WORKER_IMAGE:
-        raise DataError("Размер обработанного изображения слишком большой.")
-    # PyInstaller's GUI-subsystem executable has unreliable standard streams.
-    # A unique local temp directory with no original name/metadata avoids that
-    # ABI problem. All transient image/output files are removed on every exit.
-    # A deliberately redirected TEMP must not turn local OCR into a write
-    # of processed image bytes to a mapped/UNC network share.
+        raise PortableOcrError("image_size")
+    # The GUI-subsystem EXE uses an isolated local transient session for
+    # processed bytes/output; no pipes, user filenames or permanent storage.
     try:
         temp_root=Path(tempfile.gettempdir())
         if not _local_path(temp_root) or not _local_path(temp_root.resolve(strict=True)):
-            raise DataError("Для распознавания необходима локальная временная папка.")
+            raise PortableOcrError("temp_not_local")
     except OSError as exc:
-        raise DataError("Локальная временная папка недоступна.") from exc
+        raise PortableOcrError("temp_unavailable") from exc
     with tempfile.TemporaryDirectory(prefix="vexora-ocr-worker-",dir=temp_root) as name:
         session=Path(name).resolve()
         if image is not None:
@@ -315,35 +319,52 @@ def _portable_worker(mode: str,image: bytes|None=None) -> dict:
             process=subprocess.Popen(argv,cwd=cwd,env=_worker_environment(),
                        stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                        creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),close_fds=True)
-            code=process.wait(timeout=28 if mode=="recognize" else 12)
+            # Account for a cold onefile extraction/Defender scan. The
+            # native OCR itself still has its independent 18-second limit.
+            code=process.wait(timeout=45 if mode=="recognize" else 30)
             output=session/"output.json"
-            if code!=0 or not output.is_file() or output.stat().st_size>200000:
-                raise DataError("Встроенное распознавание недоступно.")
-            result=json.loads(output.read_text(encoding="utf-8"))
-            if result.get("engine")!="bundled-tesseract" or result.get("languages")!=["rus","eng"]:
-                raise DataError("Ответ локального OCR не подтверждён.")
+            result=None
+            if output.is_file() and output.stat().st_size<=200000:
+                try:
+                    result=json.loads(output.read_text(encoding="utf-8"))
+                except (OSError,ValueError):
+                    result=None
+            if code!=0:
+                stage=result.get("worker_error") if isinstance(result,dict) else None
+                if not isinstance(stage,str) or stage not in WORKER_FAILURE_STAGES:
+                    raise PortableOcrError("worker_exit",code)
+                raise PortableOcrError("worker_"+stage,code)
+            if not isinstance(result,dict) or result.get("engine")!="bundled-tesseract" or result.get("languages")!=["rus","eng"]:
+                raise PortableOcrError("worker_output",code)
             if mode=="recognize" and not isinstance(result.get("text"),str):
-                raise DataError("Встроенное распознавание не вернуло текст.")
+                raise PortableOcrError("worker_output",code)
             return result
+        except subprocess.TimeoutExpired as exc:
+            raise PortableOcrError("worker_timeout") from exc
         except (OSError,ValueError,subprocess.SubprocessError) as exc:
-            if isinstance(exc,DataError):
+            if isinstance(exc,PortableOcrError):
                 raise
-            raise DataError("Встроенное распознавание не завершилось. Попробуйте текст.") from exc
+            raise PortableOcrError("worker_launch") from exc
         finally:
             if process is not None:
                 _kill_worker(process)
 
 
 @lru_cache(maxsize=1)
-def _portable_available() -> bool:
-    # Release model files are pinned and checked again by the worker. Do not
-    # claim success merely because a Python module or a local CLI exists.
+def _portable_probe() -> tuple[bool,str,int|None]:
     if not model_directory().is_dir():
-        return False
+        return False,"models_missing",None
     try:
-        return _portable_worker("probe")["engine"]=="bundled-tesseract"
+        _portable_worker("probe")
+        return True,"ok",0
+    except PortableOcrError as exc:
+        return False,exc.code,exc.exit_code
     except (DataError,OSError,subprocess.SubprocessError):
-        return False
+        return False,"worker_unavailable",None
+
+
+def _portable_available() -> bool:
+    return _portable_probe()[0]
 
 
 def capability() -> dict:
@@ -352,12 +373,15 @@ def capability() -> dict:
         pillow=True
     except ImportError:
         pillow=False
-    if pillow and _portable_available():
+    available,status,code=_portable_probe() if pillow else (False,"pillow_missing",None)
+    if available:
         return {"text":True,"image":True,"languages":["rus","eng"],"engine":"bundled-tesseract",
+                "bundled_status":status,"bundled_exit_code":code,
                 "max_image_bytes":MAX_IMAGE_BYTES,"max_rows":MAX_ROWS}
     engine,langs=_engine() if pillow else (None,[])
     return {"text":True,"image":bool(engine),"languages":langs,
             "engine":"system-tesseract" if engine else None,
+            "bundled_status":status,"bundled_exit_code":code,
             "max_image_bytes":MAX_IMAGE_BYTES,"max_rows":MAX_ROWS}
 
 
@@ -393,16 +417,21 @@ def _recognize_image(encoded: str) -> tuple[str,str,list[str],str]:
         raise DataError("Распознавание уже выполняется. Дождитесь окончания.")
     try:
         image,digest=_image_bytes(encoded)
+        failure=None
         if _portable_available():
             try:
                 result=_portable_worker("recognize",image)
                 return canonical_text(result["text"]),digest,result["languages"],result["engine"]
+            except PortableOcrError as exc:
+                # A fixed diagnostic code, never the recognized text, may
+                # explain why a packaged worker did not finish.
+                failure=exc.code
             except DataError:
-                # Optional installed CLI remains a user-controlled fallback.
-                pass
+                failure="worker_unavailable"
         engine,langs=_engine()
         if not engine:
-            raise DataError("Встроенное или установленное локальное OCR недоступно. Вставьте текст вместо изображения.")
+            code=failure or _portable_probe()[1]
+            raise DataError("Встроенное или установленное локальное OCR недоступно. Вставьте текст вместо изображения. ["+code+"]")
         try:
             reply=subprocess.run([str(engine),"stdin","stdout","-l","+".join(langs),"--psm","6"],
                                  input=image,capture_output=True,timeout=25,check=False,env=_ocr_environment(engine),

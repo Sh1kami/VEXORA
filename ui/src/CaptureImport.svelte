@@ -10,7 +10,7 @@
   onMount(()=>{
     (async()=>{
       try {
-        const [caps,items]=await Promise.all([request('/ocr/capabilities'),request('/catalog'+query({server,limit:1000}))])
+        const [caps,items]=await Promise.all([request('/ocr/capabilities','GET',undefined,45000),request('/catalog'+query({server,limit:1000}))])
         if(!alive)return
         capability=caps;catalog=items
       }catch(err){if(alive)error=err.message}
@@ -33,7 +33,7 @@
   async function parse(){
     resetReview();busy=true
     try{
-      const data=await request('/ocr/preview','POST',method==='text'?{server,text}:{server,image_base64:imageData.split(',')[1]},35000)
+      const data=await request('/ocr/preview','POST',method==='text'?{server,text}:{server,image_base64:imageData.split(',')[1]},65000)
       if(!alive)return
       preview=data
       rows=data.candidates.map(r=>({...r,selected:false,item_id:r.matches?.length===1?r.matches[0].item_id:''}))

@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import hmac
 import ipaddress
 import json
+import mimetypes
 import os
 from pathlib import Path
 import tempfile
@@ -71,6 +72,9 @@ class SettingsInput(Input):
     theme: Annotated[str, Field(min_length=1, max_length=32, pattern="^[a-z0-9-]+$")] | None = None
     interface_mode: Literal["simple", "advanced"] | None = None
     optical: Literal["standard", "minimal"] | None = None
+    glass_opacity: Annotated[int, Field(strict=True, ge=30, le=90)] | None = None
+    glass_blur: Annotated[int, Field(strict=True, ge=0, le=100)] | None = None
+    glass_glow: Annotated[bool, Field(strict=True)] | None = None
     onboarding_completed: Annotated[bool, Field(strict=True)] | None = None
     ui_preferences_migrated: Annotated[bool, Field(strict=True)] | None = None
     windows_notifications: bool | None = None
@@ -587,7 +591,8 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
             raise DataError("Только параметры комиссии могут быть null")
         if changes.get("ui_preferences_migrated") is False:
             raise DataError("Миграцию настроек интерфейса нельзя отменить")
-        if set(changes) & {"theme", "interface_mode", "optical", "onboarding_completed"}:
+        if set(changes) & {"theme", "interface_mode", "optical", "onboarding_completed",
+                           "glass_opacity", "glass_blur", "glass_glow"}:
             changes["ui_preferences_migrated"] = True
         with database.session(write=True) as conn:
             snapshot = set_settings(conn, changes)
@@ -742,6 +747,11 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
     ]
     ui = next((candidate for candidate in ui_candidates if candidate and (candidate / "index.html").is_file()), None)
     if ui:
+        # StaticFiles otherwise inherits Windows registry-defined MIME types.
+        # Module scripts must remain valid with nosniff enabled.
+        for extension, mime in ((".js", "text/javascript"), (".mjs", "text/javascript"),
+                                (".css", "text/css"), (".svg", "image/svg+xml")):
+            mimetypes.add_type(mime, extension, strict=True)
         app.mount("/", StaticFiles(directory=ui, html=True), name="desktop")
     else:
         @app.get("/", include_in_schema=False)

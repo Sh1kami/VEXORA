@@ -2,6 +2,7 @@ import { mount } from 'svelte'
 import App from './App.svelte'
 import { initializeEmbeddedAuth } from './api.js'
 import './style.css'
+import './glass.css'
 
 const target = document.getElementById('app')
 if (window.parent === window) {

@@ -1,11 +1,11 @@
 name: VEXORA Windows build
 
-# Windows artifacts on every successful build; publish RC4 once, without changing earlier releases.
+# Windows artifacts on every successful build; publish RC5 once, without changing earlier releases.
 on:
   workflow_dispatch:
     inputs:
       publish_prerelease:
-        description: "Publish v0.1.0-rc.4 if its tag and release do not yet exist"
+        description: "Publish v0.1.0-rc.5 if its tag and release do not yet exist"
         type: boolean
         default: false
   push:
@@ -50,6 +50,20 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Verify embedded authorization handshake
         run: node --test ui/tests/embedded-auth.test.mjs
+      - name: Build interface and exercise real glass and durable embedded preferences
+        run: |
+          npm --prefix ui ci --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm --prefix ui run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install playwright==1.62.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m playwright install chromium
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python ui/tests/glass_preferences.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python ui/tests/embedded_preferences.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Ensure Inno Setup 6
         run: |
           $inno = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
@@ -61,7 +75,7 @@ jobs:
         run: |
           $sha = (git rev-parse HEAD).Trim()
           if ($sha -ne $env:GITHUB_SHA) { throw 'Checkout SHA differs from workflow SHA.' }
-          .\scripts\Build-Windows.ps1
+          .\scripts\Build-Windows.ps1 -SkipUIBuild
           if ($LASTEXITCODE -ne 0) { throw 'Windows build failed.' }
           Set-Content -LiteralPath 'dist/release/source-commit.txt' -Value $sha -Encoding ascii
       - uses: actions/upload-artifact@v4
@@ -80,21 +94,21 @@ jobs:
       contents: write
       actions: read
     concurrency:
-      group: vexora-publish-v0.1.0-rc.4
+      group: vexora-publish-v0.1.0-rc.5
       cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: VEXORA-Windows-x64
           path: release-files
-      - name: Verify and publish RC4 prerelease
+      - name: Verify and publish RC5 prerelease
         shell: bash
         working-directory: release-files
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag=v0.1.0-rc.4
+          tag=v0.1.0-rc.5
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$(tr -d '\r\n' < source-commit.txt)" == "$GITHUB_SHA" ]]
           test -s VEXORA-0.1.0-Setup.exe
@@ -123,23 +137,23 @@ jobs:
           [[ "$target" == "$GITHUB_SHA" ]]
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')" == "$GITHUB_SHA" ]]
           cat > "$RUNNER_TEMP/vexora-rc.md" <<'NOTES'
-          Четвёртый интеграционный артефакт VEXORA 0.1.0 для Windows x64. Сохраняет настройки интерфейса и завершённый онбординг между отдельными запусками модуля с разными локальными портами.
+          Пятый интеграционный выпуск VEXORA 0.1.0 для Windows x64. Новый Liquid Glass, гибкая прозрачность, размытие, подсветка курсора и единая визуальная система с NEXORA.
 
           - **VEXORA-0.1.0-Portable.exe** — отдельный самодостаточный файл; скачайте его в обычную папку и запустите, ничего распаковывать рядом не нужно. Во время запуска он извлекает встроенные компоненты во временную папку Windows.
           - Setup.exe — установщик; ZIP — альтернативная папочная версия, которую нужно распаковать целиком.
           - Python и Node.js устанавливать не нужно. Для встроенного окна требуется Windows WebView2 Runtime; если он недоступен, предусмотрен системный браузер.
           - SHA256SUMS.txt — контрольные суммы, source-commit.txt — проверенный коммит.
-          - Сборка прошла автоматические тесты Python и проверку обоих упакованных EXE без GUI. Однофайловый EXE проверялся без соседних файлов, из отдельной пустой рабочей директории. Нативное окно не проверялось этим headless-тестом.
+          - Сборка прошла автоматические тесты Python, реальные браузерные проверки стекла и сохранения настроек, проверку обоих упакованных EXE без GUI. Однофайловый EXE проверялся без соседних файлов, из отдельной пустой рабочей директории. Нативное окно не проверялось этим headless-тестом.
           - Аналитическое ядро, ручные импорты, интерфейс, виртуальные портфели и Telegram (с настройкой собственного бота).
           - Разрешённый API актуальных объявлений ещё не подтверждён. Реальный live-мониторинг не подключён. Демо изолировано.
           - Добавлен защищённый интеграционный режим для NEXORA: loopback, одноразовый токен сессии и управляемое завершение. Он используется только при штатном запуске родительским приложением.
-          - Режим, тема, оптика и завершённый онбординг теперь сохраняются в SQLite; старый рабочий профиль не перезаписывается.
+          - Режим, тема, оптика, прозрачность, размытие, свечение и завершённый онбординг сохраняются в SQLite; старый рабочий профиль не перезаписывается.
           - Реальные игровые покупки отсутствуют. Сборка не подписана цифровой подписью; это предварительная версия.
           NOTES
           gh release create "$tag" \
             VEXORA-0.1.0-Portable.exe VEXORA-0.1.0-Setup.exe VEXORA-0.1.0-Windows-x64.zip SHA256SUMS.txt source-commit.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
-            --title 'VEXORA 0.1.0 RC4' --notes-file "$RUNNER_TEMP/vexora-rc.md"
+            --title 'VEXORA 0.1.0 RC5' --notes-file "$RUNNER_TEMP/vexora-rc.md"
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')" == "$GITHUB_SHA" ]]
           [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '(.isPrerelease and (.isDraft | not))')" == true ]]
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url

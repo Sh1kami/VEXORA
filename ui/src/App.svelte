@@ -3,6 +3,7 @@
   import Icon from './Icon.svelte'
   import HeroArt from './HeroArt.svelte'
   import Optics from './Optics.svelte'
+  import GlassSurfaces from './GlassSurfaces.svelte'
   import Empty from './Empty.svelte'
   import Chart from './Chart.svelte'
   import { request, setToken, download, query } from './api.js'
@@ -30,15 +31,18 @@
   }
   const readLocal = (key, fallback) => { try { return localStorage.getItem(key) ?? fallback } catch { return fallback } }
   const embedded = window.parent !== window
-  const appearanceDefaults = {interface_mode:'simple',theme:'ice',optical:'standard',onboarding_completed:false}
-  const appearanceOptions = {interface_mode:['simple','advanced'],theme:['ice','lagoon','graphite'],optical:['standard','minimal']}
+  const appearanceDefaults = {interface_mode:'simple',theme:'ice',optical:'standard',onboarding_completed:false,glass_opacity:55,glass_blur:65,glass_glow:true}
+  const appearanceOptions = {interface_mode:['simple','advanced'],theme:['ice','lagoon','graphite','violet'],optical:['standard','minimal']}
   const legacyKeys = {interface_mode:'vexora.mode',theme:'vexora.theme',optical:'vexora.optical',onboarding_completed:'vexora.onboarding'}
   let preferencesLoaded = $state(false)
   let onboardingCompleted = $state(false)
   let hydrationPromise = null
   let preferenceQueue = Promise.resolve()
   function validAppearance(key, value) {
-    return key === 'onboarding_completed' ? typeof value === 'boolean' : appearanceOptions[key]?.includes(value)
+    if (key === 'onboarding_completed' || key === 'glass_glow') return typeof value === 'boolean'
+    if (key === 'glass_opacity') return Number.isInteger(value) && value >= 30 && value <= 90
+    if (key === 'glass_blur') return Number.isInteger(value) && value >= 0 && value <= 100
+    return appearanceOptions[key]?.includes(value)
   }
   function normalizeAppearance(value) {
     return Object.fromEntries(Object.entries(appearanceDefaults).map(([key,fallback]) => [key,validAppearance(key,value?.[key]) ? value[key] : fallback]))
@@ -46,6 +50,7 @@
   function applyAppearance(value) {
     const next = normalizeAppearance(value)
     mode=next.interface_mode; theme=next.theme; optical=next.optical; onboardingCompleted=next.onboarding_completed
+    glassOpacity=next.glass_opacity; glassBlur=next.glass_blur; glassGlow=next.glass_glow
   }
   async function hydrateAppearance(saved) {
     if (!hydrationPromise) hydrationPromise = (async () => {
@@ -85,6 +90,9 @@
   let mode = $state(appearanceDefaults.interface_mode)
   let theme = $state(appearanceDefaults.theme)
   let optical = $state(appearanceDefaults.optical)
+  let glassOpacity = $state(appearanceDefaults.glass_opacity)
+  let glassBlur = $state(appearanceDefaults.glass_blur)
+  let glassGlow = $state(appearanceDefaults.glass_glow)
   let server = $state('Phoenix')
   let status = $state(null)
   let connection = $state('loading')
@@ -179,6 +187,19 @@
   }
   async function changePalette(value) { if (!validAppearance('theme',value)) return; theme = value; await rememberAppearance({theme:value}) }
   async function changeOptical(value) { if (!validAppearance('optical',value)) return; optical = value; await rememberAppearance({optical:value}) }
+  async function saveGlass(key, value) {
+    if (!validAppearance(key,value)) return
+    if (key === 'glass_opacity') glassOpacity=value
+    else if (key === 'glass_blur') glassBlur=value
+    else if (key === 'glass_glow') glassGlow=value
+    await rememberAppearance({[key]:value})
+  }
+  async function resetGlass() {
+    glassOpacity=appearanceDefaults.glass_opacity
+    glassBlur=appearanceDefaults.glass_blur
+    glassGlow=appearanceDefaults.glass_glow
+    await rememberAppearance({glass_opacity:glassOpacity,glass_blur:glassBlur,glass_glow:glassGlow})
+  }
   async function changeMode(value, save = true) {
     if (!validAppearance('interface_mode',value)) return
     mode = value
@@ -348,7 +369,7 @@
   }
   async function finishOnboarding(skip = false) {
     await act(async () => {
-      const choices = {onboarding_completed:true,interface_mode:mode,theme,optical}
+      const choices = {onboarding_completed:true,interface_mode:mode,theme,optical,glass_opacity:glassOpacity,glass_blur:glassBlur,glass_glow:glassGlow}
       if (!skip) {
         const selected=onboardingServer.trim()
         if (!selected) throw new Error('Укажите сервер.')
@@ -465,7 +486,7 @@
       const body = {
         server:String(settingsDraft.server).trim(), monitor_enabled:!!settingsDraft.monitor_enabled,
         poll_seconds:Number(settingsDraft.poll_seconds), fee_bps:numberOrNull(settingsDraft.fee_bps),
-        theme, optical, interface_mode:mode,
+        theme, optical, interface_mode:mode, glass_opacity:glassOpacity, glass_blur:glassBlur, glass_glow:glassGlow,
       }
       await persistPreferences(body); showToast('Настройки сохранены'); await loadView()
     })
@@ -530,28 +551,60 @@
     const days = {'24h':1,'7d':7,'14d':14,'30d':30,'90d':90}[period] ?? 30
     return (list ?? []).filter((x)=>{ const t=Date.parse(x.sold_at ?? x.date ?? x.day ?? x.period_start); return Number.isFinite(t) && t >= now-days*86400000 && t <= now+300000 })
   }
+  const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)')
+  let glowFrame=0, lastGlow=null, glowTarget=null, glowX=0, glowY=0
+  function clearGloss() {
+    if (glowFrame) cancelAnimationFrame(glowFrame)
+    glowFrame=0; glowTarget=null
+    if (lastGlow) {
+      lastGlow.style.removeProperty('--cursor-x'); lastGlow.style.removeProperty('--cursor-y')
+      lastGlow=null
+    }
+  }
   function changeGloss(event) {
-    if (optical === 'minimal') return
-    const r = event.currentTarget.getBoundingClientRect()
-    event.currentTarget.style.setProperty('--cursor-x',((event.clientX-r.left)/r.width*100).toFixed(1)+'%')
-    event.currentTarget.style.setProperty('--cursor-y',((event.clientY-r.top)/r.height*100).toFixed(1)+'%')
+    if (optical === 'minimal' || !glassGlow || event.pointerType === 'touch' || reducedMotion.matches) {
+      clearGloss(); return
+    }
+    glowTarget=event.target instanceof Element ? event.target.closest('.hero,.panel,.signal-bar,.bottom-dock') : null
+    glowX=event.clientX; glowY=event.clientY
+    if (glowFrame) return
+    glowFrame=requestAnimationFrame(()=>{
+      glowFrame=0
+      if (lastGlow && lastGlow!==glowTarget) {
+        lastGlow.style.removeProperty('--cursor-x'); lastGlow.style.removeProperty('--cursor-y')
+      }
+      lastGlow=glowTarget
+      if (!lastGlow?.isConnected) return
+      const r=lastGlow.getBoundingClientRect()
+      if (!r.width || !r.height) return
+      lastGlow.style.setProperty('--cursor-x',Math.max(0,Math.min(100,100*(glowX-r.left)/r.width)).toFixed(1)+'%')
+      lastGlow.style.setProperty('--cursor-y',Math.max(0,Math.min(100,100*(glowY-r.top)/r.height)).toFixed(1)+'%')
+    })
   }
   onMount(() => {
+    const shell=document.querySelector('.app-shell')
+    shell?.addEventListener('pointermove',changeGloss,{passive:true})
+    shell?.addEventListener('pointerleave',clearGloss)
     window.addEventListener('hashchange',switchRoute)
     window.addEventListener('pywebviewready',nativeRefresh)
     void nativeRefresh()
     void loadView()
     pollHandle = setInterval(pollStatus, 20000)
     return () => {
+      shell?.removeEventListener('pointermove',changeGloss)
+      shell?.removeEventListener('pointerleave',clearGloss)
       window.removeEventListener('hashchange',switchRoute)
       window.removeEventListener('pywebviewready',nativeRefresh)
-      clearInterval(pollHandle); clearTimeout(toastTimer)
+      clearInterval(pollHandle); clearTimeout(toastTimer); clearGloss()
     }
   })
 </script>
 
 <Optics/>
-<div class="app-shell" class:simple={isSimple} data-theme={theme} data-optical={optical}>
+<div class="app-shell" class:simple={isSimple} data-theme={theme} data-optical={optical} data-glow={glassGlow ? 'on' : 'off'}
+     data-glass-opacity={glassOpacity} data-glass-blur={glassBlur} style:--glass-alpha={glassOpacity/100}
+     style:--liquid-blur={glassBlur*.18+'px'}>
+  <GlassSurfaces {optical} {theme} opacity={glassOpacity} blur={glassBlur}/>
   <a class="skip-link" href="#main" onclick={(e)=>{e.preventDefault();document.getElementById("main")?.focus()}}>Перейти к содержимому</a>
   <header class="topbar">
     <button class="brand" onclick={() => goto('overview')} aria-label="VEXORA — главная">
@@ -596,7 +649,7 @@
     {#if error}<div class="notice warning-notice" role="alert"><Icon name="alert"/><p>{error}</p><button class="button tertiary" onclick={loadView}>Повторить</button></div>{/if}
 
     {#if route === 'overview'}
-      <section class="hero glass" onpointermove={changeGloss} aria-labelledby="hero-title">
+      <section class="hero glass" aria-labelledby="hero-title">
         <div class="hero-material"><HeroArt/></div>
         <div class="hero-content">
           <div class="eyebrow"><span class="tiny-line"></span> РЫНОЧНЫЙ ТЕРМИНАЛ <span class="eyebrow-server">/ {server.toUpperCase()}</span></div>
@@ -795,8 +848,15 @@
           <section class="panel content-panel settings-panel">
             <div class="panel-head"><div><div class="eyebrow">ВНЕШНИЙ ВИД</div><h2>Интерфейс</h2></div><span class="item-symbol"><Icon name="layers"/></span></div>
             <div class="settings-fields">
-              <span class="field-label">Тема</span><div class="theme-choices" aria-label="Темы">{#each [['ice','Лёд'],['lagoon','Лагуна'],['graphite','Графит']] as [value,name]}<button class:chosen={theme===value} aria-pressed={theme===value} onclick={() => changePalette(value)}><span class={'swatch '+value}></span>{name}</button>{/each}</div>
+              <span class="field-label">Тема</span><div class="theme-choices" aria-label="Темы">{#each [['ice','Лёд'],['lagoon','Лагуна'],['graphite','Графит'],['violet','Фиолетовый']] as [value,name]}<button class:chosen={theme===value} aria-pressed={theme===value} onclick={() => changePalette(value)}><span class={'swatch '+value}></span>{name}</button>{/each}</div>
               <label class="field">Материал<select value={optical} onchange={(e)=>changeOptical(e.currentTarget.value)}><option value="standard">Liquid Glass</option><option value="minimal">Матовый · минимум эффектов</option></select></label>
+              <div class="material-controls" class:inactive={optical==='minimal'}>
+                <label class="glass-slider"><span>Непрозрачность стекла <output>{glassOpacity}%</output></span><input aria-label="Непрозрачность стекла" type="range" min="30" max="90" step="5" style:--range-fill={(glassOpacity-30)/60*100+'%'} bind:value={glassOpacity} onchange={()=>saveGlass('glass_opacity',glassOpacity)} disabled={optical==='minimal'}/></label>
+                <label class="glass-slider"><span>Размытие стекла <output>{glassBlur}%</output></span><input aria-label="Размытие стекла" type="range" min="0" max="100" step="5" style:--range-fill={glassBlur+'%'} bind:value={glassBlur} onchange={()=>saveGlass('glass_blur',glassBlur)} disabled={optical==='minimal'}/></label>
+                <label class="checkbox glass-check"><input type="checkbox" checked={glassGlow} onchange={(e)=>saveGlass('glass_glow',e.currentTarget.checked)} disabled={optical==='minimal'}/> Мягкая подсветка при движении курсора</label>
+                <small>Меняется прозрачность панелей, не текста. Матовый режим отключает оптические слои и подсветку.</small>
+                <button class="button tertiary reset-material" onclick={resetGlass}>Восстановить настройки стекла</button>
+              </div>
               <span class="field-label">Навигация</span><div class="segmented left-aligned"><button class:chosen={isSimple} aria-pressed={isSimple} onclick={() => changeMode('simple')}>Простой</button><button class:chosen={!isSimple} aria-pressed={!isSimple} onclick={() => changeMode('advanced')}>Расширенный</button></div>
               {#if native?.windows}<label class="checkbox"><input type="checkbox" checked={native.autostart} onchange={(e)=>nativeSet('autostart',e.currentTarget.checked)}/> Запускать при входе в Windows</label>{/if}
               {#if native?.tray}<label class="checkbox"><input type="checkbox" checked={native.minimize_to_tray} onchange={(e)=>nativeSet('minimize_to_tray',e.currentTarget.checked)}/> Закрывать окно в системный трей</label>{/if}

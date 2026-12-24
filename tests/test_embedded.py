@@ -37,6 +37,8 @@ class EmbeddedLifecycle(unittest.TestCase):
         self.ui.mkdir()
         # Windows CI runs Python tests before building the production UI.
         (self.ui / "index.html").write_text("<!doctype html><title>VEXORA</title>", encoding="utf-8")
+        (self.ui / "module.js").write_text("export const ready = true;", encoding="utf-8")
+        (self.ui / "style.css").write_text("body { color: white; }", encoding="utf-8")
         self.ready = self.session / "ready.json"
         self.stop = self.session / "stop"
         self.token = secrets.token_urlsafe(32)
@@ -112,6 +114,10 @@ class EmbeddedLifecycle(unittest.TestCase):
             self.assertIn("connect-src 'self'", page.headers["Content-Security-Policy"])
             self.assertIsNone(page.headers.get("X-Frame-Options"))
             self.assertNotIn(self.token.encode(), page.read())
+        for asset, mime in (("module.js", "text/javascript"), ("style.css", "text/css")):
+            with self.request(asset) as response:
+                self.assertEqual(response.headers.get_content_type(), mime)
+                self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
         with self.request("__vexora_embed") as response:
             self.assertEqual(json.load(response), {"protocol": 1, "parent_origin": ORIGIN})
             self.assertEqual(response.headers["Cache-Control"], "no-store")

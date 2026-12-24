@@ -1,0 +1,720 @@
+"""Local/VPS REST application and same-origin desktop UI."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from starlette.background import BackgroundTask
+
+from .config import Config
+from .db import (
+    Database, DataError, all_strategies, catalog_item, get_settings, get_strategy,
+    ingest, json_write, row_dict, rows_dict, seed_demo, set_settings, utc_now,
+)
+from .monitor import Monitor, analyze_item, evaluate_watchlist, opportunity_rows
+from .providers import ImportValidationError, MONEY_MAX, normalize_records, parse_csv
+
+VERSION = "0.1.0"
+BASE = Path(__file__).resolve().parents[1]
+SafeName = Annotated[str, Field(min_length=1, max_length=200)]
+Server = Annotated[str | None, Query(min_length=1, max_length=100)]
+Money = Annotated[int, Field(strict=True, ge=0, le=MONEY_MAX)]
+NonzeroMoney = Annotated[int, Field(strict=True, ge=1, le=MONEY_MAX)]
+Pct = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
+Count = Annotated[int, Field(strict=True, ge=1, le=100_000)]
+Scenario = Literal["conservative", "realistic", "optimistic"]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class WatchInput(Input):
+    enabled: bool | None = None
+    target_price: NonzeroMoney | None = None
+    min_profit: Money | None = Field(None, validation_alias=AliasChoices("min_profit", "min_net_profit"))
+    min_discount_pct: Pct | None = None
+    strategy_id: Annotated[str, Field(min_length=1, max_length=100)] | None = None
+
+
+class ImportInput(Input):
+    kind: Literal["catalog", "sales", "listings", "aggregates"]
+    csv: str | None = None
+    records: Annotated[list[dict], Field(max_length=20_000)] | None = None
+
+    @model_validator(mode="after")
+    def exactly_one(self):
+        if (self.csv is None) == (self.records is None):
+            raise ValueError("Укажите только csv или records")
+        return self
+
+
+class SettingsInput(Input):
+    server: SafeName | None = None
+    monitor_enabled: bool | None = None
+    poll_seconds: Annotated[int, Field(strict=True, ge=60, le=3600)] | None = None
+    fee_bps: Annotated[int, Field(strict=True, ge=0, le=10_000)] | None = None
+    fee_cap: Money | None = None
+    theme: Annotated[str, Field(min_length=1, max_length=32, pattern="^[a-z0-9-]+$")] | None = None
+    interface_mode: Literal["simple", "advanced"] | None = None
+    windows_notifications: bool | None = None
+    sound_enabled: bool | None = None
+
+
+class StrategyRules(Input):
+    min_discount_pct: Pct | None = None
+    min_net_profit: Money | None = Field(None, validation_alias=AliasChoices("min_net_profit", "min_profit"))
+    min_roi_pct: Annotated[float, Field(ge=0, le=100_000, allow_inf_nan=False)] | None = None
+    max_purchase_price: NonzeroMoney | None = Field(None, validation_alias=AliasChoices("max_purchase_price", "max_price"))
+    min_liquidity: Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False)] | None = None
+    min_sales: Count | None = None
+    min_confidence: Pct | None = None
+    max_history_age_hours: Annotated[int, Field(ge=1, le=2160)] | None = Field(None, validation_alias=AliasChoices("max_history_age_hours", "max_stat_age_hours"))
+    max_listing_age_seconds: Annotated[int, Field(ge=1, le=86400)] | None = None
+    target_price: NonzeroMoney | None = None
+    fee_bps: Annotated[int, Field(ge=0, le=10_000)] | None = None
+    fee_cap: Money | None = None
+    buy_fee_bps: Annotated[int, Field(ge=0, le=10_000)] | None = None
+    allow_risk: bool | None = None
+    alert_rare: bool | None = None
+    categories: Annotated[list[SafeName], Field(max_length=100)] | None = None
+    excluded_items: Annotated[list[SafeName], Field(max_length=1000)] | None = None
+    rare_items: Annotated[list[SafeName], Field(max_length=1000)] | None = None
+    anomaly_discount_pct: Pct | None = None
+    market_shift_pct: Pct | None = None
+    min_price_drop_pct: Pct | None = None
+
+
+class StrategyInput(StrategyRules):
+    name: SafeName | None = None
+    rules: StrategyRules | None = None
+
+    def strategy_values(self):
+        return {
+            **self.model_dump(exclude={"name", "rules"}, exclude_unset=True),
+            **(self.rules.model_dump(exclude_unset=True) if self.rules else {}),
+        }
+
+
+class OpportunityInput(Input):
+    status: Literal["active", "ignored"]
+
+
+class NotificationInput(Input):
+    read: bool
+
+
+class PortfolioInput(Input):
+    name: SafeName
+    balance: Money = Field(validation_alias=AliasChoices("balance", "initial_balance"))
+    scenario: Scenario = "realistic"
+    fee_bps: Annotated[int, Field(strict=True, ge=0, le=10_000)] | None = None
+    fee_cap: Money | None = None
+
+
+class BuyInput(Input):
+    item_id: SafeName | None = None
+    server: SafeName | None = None
+    price: NonzeroMoney | None = None
+    quantity: Count = 1
+    opportunity_id: Annotated[int, Field(gt=0)] | None = None
+    variant: Annotated[str, Field(max_length=200)] = ""
+
+
+class SellInput(Input):
+    lot_id: str | int = Field(validation_alias=AliasChoices("lot_id", "holding_id"))
+    price: NonzeroMoney
+    quantity: Count = 1
+
+
+class AutomationInput(Input):
+    strategy_id: SafeName
+    enabled: bool
+
+
+def _loopback(host: str | None) -> bool:
+    if not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+        return addr.is_loopback or bool(getattr(addr, "ipv4_mapped", None) and addr.ipv4_mapped.is_loopback)
+    except ValueError:
+        return False
+
+
+def _request_host(header: str) -> str:
+    try:
+        return (urlsplit("//" + header).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+class LocalAccess:
+    """Explicit Host/Origin gates to prevent local browser requests via DNS rebinding."""
+    def __init__(self, app, config: Config):
+        self.app = app
+        self.config = config
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        req = Request(scope)
+        host = req.headers.get("host", "")
+        if _request_host(host) not in self.config.allowed_hosts:
+            await JSONResponse({"detail": "Недопустимый Host"}, status_code=400)(scope, receive, send)
+            return
+        client_host = (scope.get("client") or [""])[0]
+        local = _loopback(client_host)
+        token = self.config.api_token
+        api = req.url.path.startswith("/api/") or req.url.path == "/api"
+        health = req.url.path == "/healthz"
+        if (not local and not token) or (api and token and not self._authorized(req, token)):
+            response = JSONResponse({"detail": "Требуется локальный доступ или действующий API-токен"},
+                                    status_code=401, headers={"WWW-Authenticate": "Bearer"})
+            await response(scope, receive, send)
+            return
+        if health and not local and not self._authorized(req, token):
+            await JSONResponse({"detail": "Требуется API-токен"}, status_code=401)(scope, receive, send)
+            return
+        origin = req.headers.get("origin")
+        if api and origin:
+            try:
+                parts = urlsplit(origin)
+                legitimate = (parts.scheme in {"http", "https"} and parts.netloc.lower() == host.lower()
+                              and not (parts.path or parts.query or parts.fragment or parts.username))
+            except ValueError:
+                legitimate = False
+            if not legitimate:
+                await JSONResponse({"detail": "Запрос из стороннего сайта запрещён"}, status_code=403)(scope, receive, send)
+                return
+        if api and req.method in {"POST", "PATCH", "PUT"}:
+            try:
+                advertised = int(req.headers.get("content-length", "0"))
+            except ValueError:
+                await JSONResponse({"detail": "Неверная длина запроса"}, status_code=400)(scope, receive, send)
+                return
+            if advertised < 0 or advertised > self.config.max_body_bytes:
+                await JSONResponse({"detail": "Слишком большой запрос"}, status_code=413)(scope, receive, send)
+                return
+            buffer = bytearray()
+            while True:
+                frame = await receive()
+                if frame["type"] == "http.disconnect":
+                    return
+                buffer.extend(frame.get("body", b""))
+                if len(buffer) > self.config.max_body_bytes:
+                    await JSONResponse({"detail": "Слишком большой запрос"}, status_code=413)(scope, receive, send)
+                    return
+                if not frame.get("more_body"):
+                    break
+            sent = False
+
+            async def replay():
+                nonlocal sent
+                if sent:
+                    return await receive()
+                sent = True
+                return {"type": "http.request", "body": bytes(buffer), "more_body": False}
+
+            receiver = replay
+        else:
+            receiver = receive
+
+        async def protect(message):
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", []).extend([
+                    (b"x-content-type-options", b"nosniff"), (b"referrer-policy", b"no-referrer"),
+                    (b"x-frame-options", b"DENY"),
+                ])
+                if api:
+                    message["headers"].append((b"cache-control", b"no-store"))
+            await send(message)
+
+        await self.app(scope, receiver, protect)
+
+    @staticmethod
+    def _authorized(request, token):
+        supplied = request.headers.get("authorization", "")
+        scheme, _, credential = supplied.partition(" ")
+        return scheme.lower() == "bearer" and bool(token) and hmac.compare_digest(
+            credential.encode("utf-8"), token.encode("utf-8")
+        )
+
+
+def create_app(config: Config | None = None, provider=None) -> FastAPI:
+    from .paper import PaperError, PaperTrading
+
+    config = config or Config.from_env()
+    database = Database(config.db_path, config.demo)
+    monitor = Monitor(database, provider)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        await asyncio.to_thread(database.setup)
+        def initialize():
+            conn = database.open()
+            try:
+                PaperTrading(conn).migrate()
+            finally:
+                conn.close()
+            if config.demo:
+                with database.session(write=True) as tx:
+                    seed_demo(tx)
+                    evaluate_watchlist(tx)
+        await asyncio.to_thread(initialize)
+        task = asyncio.create_task(monitor.run()) if config.start_monitor else None
+        try:
+            yield
+        finally:
+            monitor.stop()
+            if task:
+                try:
+                    await asyncio.wait_for(task, timeout=5)
+                except (TimeoutError, asyncio.CancelledError):
+                    task.cancel()
+
+    app = FastAPI(title="VEXORA API", version=VERSION, lifespan=lifespan, docs_url=None,
+                  redoc_url=None, openapi_url=None)
+    app.add_middleware(LocalAccess, config=config)
+    app.state.database = database
+    app.state.monitor = monitor
+
+    @app.exception_handler(DataError)
+    @app.exception_handler(ImportValidationError)
+    @app.exception_handler(PaperError)
+    def invalid_data(_request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    def resolve_server(conn, supplied):
+        value = supplied.strip() if supplied else get_settings(conn)["server"]
+        if not value or any(ord(char) < 32 for char in value):
+            raise DataError("Некорректный сервер")
+        return value
+
+    def watch_rows(conn, server):
+        data = rows_dict(conn.execute(
+            """SELECT w.*,c.name,c.category,c.image_url,c.variant,c.source FROM watchlist w
+               JOIN catalog c ON w.server=c.server AND w.item_id=c.item_id
+               WHERE w.server=? ORDER BY c.name COLLATE NOCASE,w.item_id""",
+            (server,),
+        ))
+        return [{**row, "enabled": bool(row["enabled"])} for row in data]
+
+    def status_object(conn):
+        settings = get_settings(conn)
+        server = settings["server"]
+        where = " WHERE server=?"
+        counts = {key: conn.execute("SELECT count(*) FROM " + table + (where if scoped else ""),
+                                   (server,) if scoped else ()).fetchone()[0]
+                  for key, table, scoped in (
+                      ("catalog", "catalog", True), ("watchlist", "watchlist", True),
+                      ("opportunities", "opportunities", True), ("notifications", "notifications", False),
+                  )}
+        counts["portfolios"] = len(PaperTrading(conn).list_portfolios())
+        caps = monitor.provider.capabilities
+        poll = row_dict(conn.execute("SELECT * FROM poll_state WHERE source=?",
+                                    (monitor.provider.name,)).fetchone()) or {}
+        hist = conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM historical_sales WHERE server=?)", (server,)
+        ).fetchone()[0]
+        agg = conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM aggregates WHERE server=?)", (server,)
+        ).fetchone()[0]
+        observed_listings = conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM listings WHERE server=?)", (server,)
+        ).fetchone()[0]
+        return {
+            "version": VERSION, "mode": "demo" if config.demo else "production",
+            "server": server, "counts": counts, "settings": settings,
+            "monitor": {
+                "enabled": settings["monitor_enabled"], "last_poll": poll.get("last_poll"),
+                "last_success": poll.get("last_success"), "last_error": poll.get("last_error"),
+                "interval_seconds": settings["poll_seconds"],
+            },
+            "sources": {
+                "catalog": "provider" if caps.get("catalog") else "manual" if counts["catalog"] else "none",
+                "historical": "provider" if caps.get("sales") else "manual" if hist else "aggregates" if agg else "none",
+                "live": bool(caps.get("listings")) and not config.demo,
+                "snapshots": bool(observed_listings),
+                "status": "demo" if config.demo else "available" if any(caps.values()) else "manual_only",
+                "detail": ("Синтетические данные; не рыночная статистика." if config.demo else
+                           getattr(monitor.provider, "reason", "Подключён разрешённый источник.")),
+                "capabilities": dict(caps),
+            },
+            "telegram": {"configured": config.telegram_configured},
+        }
+
+    @app.get("/healthz")
+    def health():
+        with database.session() as conn:
+            conn.execute("SELECT 1").fetchone()
+        return {"ok": True, "version": VERSION}
+
+    @app.get("/api/status")
+    def status():
+        with database.session() as conn:
+            return status_object(conn)
+
+    @app.get("/api/servers")
+    def servers():
+        with database.session() as conn:
+            distinct = [row[0] for row in conn.execute(
+                "SELECT DISTINCT server FROM catalog ORDER BY server COLLATE NOCASE"
+            )]
+            selected = get_settings(conn)["server"]
+        canonical = {item.casefold(): item for item in ["Phoenix", *distinct, selected]}
+        return list(canonical.values())
+
+    @app.get("/api/catalog")
+    def catalog(server: Server = None, q: str = Query("", max_length=200),
+                category: str = Query("", max_length=200), limit: int = Query(500, ge=1, le=1000),
+                offset: int = Query(0, ge=0)):
+        with database.session() as conn:
+            selected = resolve_server(conn, server)
+            conn.create_function("vexora_fold", 1, lambda value: value.casefold(), deterministic=True)
+            return rows_dict(conn.execute(
+                """SELECT * FROM catalog WHERE server=?
+                   AND (?='' OR instr(vexora_fold(name),?)>0 OR instr(vexora_fold(item_id),?)>0)
+                   AND (?='' OR vexora_fold(category)=?) ORDER BY name COLLATE NOCASE,item_id
+                   LIMIT ? OFFSET ?""",
+                (selected, q, q.casefold(), q.casefold(), category, category.casefold(), limit, offset),
+            ))
+
+    @app.get("/api/watchlist")
+    def watchlist(server: Server = None):
+        with database.session() as conn:
+            return watch_rows(conn, resolve_server(conn, server))
+
+    @app.put("/api/watchlist/{item_id}")
+    @app.post("/api/watchlist/{item_id}", include_in_schema=False)
+    def put_watch(item_id: str, body: WatchInput, server: Server = None):
+        with database.session(write=True) as conn:
+            selected = resolve_server(conn, server)
+            item = catalog_item(conn, selected, item_id)
+            old = conn.execute("SELECT * FROM watchlist WHERE server=? AND item_id=?",
+                               (selected, item_id)).fetchone()
+            value = {"enabled": 1, "target_price": None, "min_profit": None, "min_discount_pct": None,
+                     "strategy_id": "balanced", "created_at": utc_now()}
+            if old:
+                value.update(dict(old))
+            changes = body.model_dump(exclude_unset=True)
+            if changes.get("enabled", True) is None:
+                raise DataError("enabled не может быть null")
+            value.update(changes)
+            if value["strategy_id"]:
+                get_strategy(conn, value["strategy_id"])
+            conn.execute(
+                """INSERT INTO watchlist(server,item_id,enabled,target_price,min_profit,min_discount_pct,strategy_id,created_at)
+                   VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(server,item_id) DO UPDATE SET
+                   enabled=excluded.enabled,target_price=excluded.target_price,min_profit=excluded.min_profit,
+                   min_discount_pct=excluded.min_discount_pct,strategy_id=excluded.strategy_id""",
+                (item["server"], item_id, value["enabled"], value["target_price"], value["min_profit"],
+                 value["min_discount_pct"], value["strategy_id"], value["created_at"]),
+            )
+            evaluate_watchlist(conn)
+            return next(row for row in watch_rows(conn, selected) if row["item_id"] == item_id)
+
+    @app.delete("/api/watchlist/{item_id}")
+    def del_watch(item_id: str, server: Server = None):
+        with database.session(write=True) as conn:
+            cursor = conn.execute("DELETE FROM watchlist WHERE server=? AND item_id=?",
+                                  (resolve_server(conn, server), item_id))
+            return {"deleted": bool(cursor.rowcount)}
+
+    @app.get("/api/analytics/{item_id}")
+    def item_analytics(item_id: str, server: Server = None, variant: str | None = Query(None, max_length=200)):
+        with database.session() as conn:
+            return analyze_item(conn, resolve_server(conn, server), item_id, variant)
+
+    @app.get("/api/opportunities")
+    def opportunities(server: Server = None, status: Literal["active", "ignored"] | None = None,
+                      limit: int = Query(200, ge=1, le=1000)):
+        with database.session() as conn:
+            return opportunity_rows(
+                conn, "WHERE o.server=? AND (? IS NULL OR o.status=?) ORDER BY o.detected_at DESC,o.id DESC LIMIT ?",
+                (resolve_server(conn, server), status, status, limit),
+            )
+
+    @app.patch("/api/opportunities/{identifier}")
+    def update_opportunity(identifier: int, body: OpportunityInput):
+        with database.session(write=True) as conn:
+            if not conn.execute("UPDATE opportunities SET status=? WHERE id=?",
+                                (body.status, identifier)).rowcount:
+                raise HTTPException(404, "Событие не найдено")
+            return opportunity_rows(conn, "WHERE o.id=?", (identifier,))[0]
+
+    @app.get("/api/opportunities/{identifier}/listing")
+    def listing_observations(identifier: int):
+        with database.session() as conn:
+            matches = opportunity_rows(conn, "WHERE o.id=?", (identifier,))
+            if not matches:
+                raise HTTPException(404, "Событие не найдено")
+            event = matches[0]
+            ref = (event["server"], event["source"], event["listing_id"])
+            latest = row_dict(conn.execute("SELECT * FROM listings WHERE server=? AND source=? AND id=?", ref).fetchone())
+            history = rows_dict(conn.execute(
+                """SELECT observed_at,price,quantity FROM listing_history WHERE server=? AND source=? AND id=?
+                   ORDER BY observed_at DESC LIMIT 1000""", ref,
+            ))
+            return {"event": event, "latest": latest, "history": history,
+                    "availability": "not_verified", "source": "last_observation"}
+
+    @app.get("/api/notifications")
+    def notifications(limit: int = Query(200, ge=1, le=1000), after_id: int | None = Query(None, ge=0)):
+        with database.session() as conn:
+            results = rows_dict(conn.execute(
+                """SELECT n.*,o.server,o.item_id,o.listing_id,o.kind,o.price,o.market_price,o.net_profit,
+                          o.discount_pct,o.confidence,o.source,o.observed_at,o.detected_at,o.detail,
+                          c.name,c.image_url
+                   FROM notifications n JOIN opportunities o ON n.opportunity_id=o.id
+                   JOIN catalog c ON o.server=c.server AND o.item_id=c.item_id
+                   WHERE (? IS NULL OR n.id>?) ORDER BY n.id """
+                + ("ASC" if after_id is not None else "DESC") + " LIMIT ?",
+                (after_id, after_id, limit),
+            ))
+            for row in results:
+                row["read"] = bool(row["read"])
+                detail = json.loads(row.pop("detail"))
+                row["priority"] = detail.get("priority")
+                row["url"] = detail.get("url")
+                row["availability"] = detail.get("availability")
+            return results
+
+    @app.patch("/api/notifications/{identifier}")
+    def mark_notification(identifier: int, body: NotificationInput):
+        with database.session(write=True) as conn:
+            if not conn.execute("UPDATE notifications SET read=? WHERE id=?", (body.read, identifier)).rowcount:
+                raise HTTPException(404, "Уведомление не найдено")
+            return {"id": identifier, "read": body.read}
+
+    @app.get("/api/strategies")
+    def strategies():
+        with database.session() as conn:
+            return all_strategies(conn)
+
+    @app.post("/api/strategies", status_code=201)
+    def create_strategy(body: StrategyInput):
+        if not body.name:
+            raise DataError("Укажите название стратегии")
+        identifier = uuid4().hex
+        rules = {key: value for key, value in body.strategy_values().items() if value is not None}
+        with database.session(write=True) as conn:
+            conn.execute("INSERT INTO strategies(id,name,preset,rules) VALUES(?,?,0,?)",
+                         (identifier, body.name, json_write(rules)))
+            return get_strategy(conn, identifier)
+
+    @app.patch("/api/strategies/{identifier}")
+    def edit_strategy(identifier: str, body: StrategyInput):
+        with database.session(write=True) as conn:
+            before = get_strategy(conn, identifier)
+            if before["preset"]:
+                raise HTTPException(409, "Встроенная стратегия неизменна; создайте свою")
+            rules = dict(before["rules"])
+            for key, value in body.strategy_values().items():
+                if value is None:
+                    rules.pop(key, None)
+                else:
+                    rules[key] = value
+            conn.execute("UPDATE strategies SET name=?,rules=? WHERE id=?",
+                         (body.name or before["name"], json_write(rules), identifier))
+            return get_strategy(conn, identifier)
+
+    @app.delete("/api/strategies/{identifier}")
+    def remove_strategy(identifier: str):
+        with database.session(write=True) as conn:
+            if get_strategy(conn, identifier)["preset"]:
+                raise HTTPException(409, "Встроенная стратегия неизменна")
+            engine = PaperTrading(conn)
+            for row in conn.execute("SELECT portfolio_id FROM paper_auto WHERE strategy_id=?", (identifier,)):
+                engine.configure(row["portfolio_id"], auto_enabled=False, strategy_id=None)
+            conn.execute("DELETE FROM strategies WHERE id=?", (identifier,))
+            return {"deleted": True}
+
+    @app.get("/api/settings")
+    def settings():
+        with database.session() as conn:
+            return get_settings(conn)
+
+    @app.patch("/api/settings")
+    def update_settings(body: SettingsInput):
+        changes = body.model_dump(exclude_unset=True)
+        if any(value is None for key, value in changes.items() if key not in {"fee_bps", "fee_cap"}):
+            raise DataError("Только параметры комиссии могут быть null")
+        with database.session(write=True) as conn:
+            snapshot = set_settings(conn, changes)
+            if changes.get("monitor_enabled") is True or set(changes) & {"fee_bps", "fee_cap", "server"}:
+                evaluate_watchlist(conn)
+        if set(changes) & {"monitor_enabled", "poll_seconds", "server"}:
+            monitor.changed()
+        return snapshot
+
+    @app.post("/api/import")
+    def import_data(body: ImportInput):
+        data = parse_csv(body.csv, body.kind) if body.csv is not None else normalize_records(body.records, body.kind)
+        for row in data:
+            supplied = row.get("source")
+            row["source"] = ("manual" if not supplied or supplied == "manual" else
+                             supplied if supplied.startswith("manual:") else f"manual:{supplied}")
+        with database.session(write=True) as conn:
+            outcome = ingest(conn, data, body.kind)
+            outcome["new_events"] = evaluate_watchlist(conn) if body.kind in {"listings", "sales"} else 0
+        return outcome
+
+    @app.get("/api/portfolios")
+    def portfolios():
+        with database.session() as conn:
+            return PaperTrading(conn).list_portfolios()
+
+    @app.post("/api/portfolios", status_code=201)
+    def create_portfolio(body: PortfolioInput):
+        with database.session(write=True) as conn:
+            settings = get_settings(conn)
+            fee = body.fee_bps if body.fee_bps is not None else settings["fee_bps"]
+            cap = body.fee_cap if body.fee_cap is not None else settings.get("fee_cap")
+            return PaperTrading(conn).create_portfolio(body.name, body.balance, body.scenario,
+                                                       fee_bps=fee, fee_cap=cap)
+
+    @app.get("/api/portfolios/{identifier}")
+    def portfolio(identifier: str):
+        with database.session() as conn:
+            result = PaperTrading(conn).get_portfolio(identifier)
+            result["automation"] = row_dict(conn.execute("SELECT * FROM paper_auto WHERE portfolio_id=?",
+                                                       (identifier,)).fetchone())
+            if result["automation"] is not None:
+                result["automation"]["enabled"] = bool(result["automation"]["enabled"])
+            return result
+
+    @app.post("/api/portfolios/{identifier}/buy")
+    def virtual_buy(identifier: str, body: BuyInput):
+        with database.session(write=True) as conn:
+            if body.opportunity_id is not None:
+                events = opportunity_rows(conn, "WHERE o.id=?", (body.opportunity_id,))
+                if not events:
+                    raise HTTPException(404, "Событие не найдено")
+                event = events[0]
+                detail = event["detail"]
+                price = event["price"]
+                if price is None:
+                    raise DataError("Для события не наблюдалось цены объявления")
+                if body.quantity > detail.get("listing_quantity", 1):
+                    raise DataError("Симуляция не может купить больше наблюдавшегося предложения")
+                payload = {"item_id": event["item_id"], "server": event["server"], "price": price,
+                           "variant": detail.get("variant") or "", "listing_id": event["listing_id"],
+                           "observed_at": event["observed_at"], "listed_at": detail.get("listed_at"),
+                           "estimated_resale": detail.get("estimated_resale"), "source": "manual",
+                           "strategy_id": detail.get("strategy_id"), "buy_fee_bps": detail.get("buy_fee_bps", 0)}
+            else:
+                if not body.item_id or body.price is None:
+                    raise DataError("Укажите товар и цену виртуальной покупки")
+                item = catalog_item(conn, resolve_server(conn, body.server), body.item_id)
+                payload = {"item_id": item["item_id"], "server": item["server"], "price": body.price,
+                           "variant": body.variant, "source": "manual"}
+            return PaperTrading(conn).buy(identifier, quantity=body.quantity, **payload)
+
+    @app.post("/api/portfolios/{identifier}/sell")
+    def virtual_sell(identifier: str, body: SellInput):
+        with database.session(write=True) as conn:
+            return PaperTrading(conn).sell(identifier, holding_id=str(body.lot_id), price=body.price,
+                                           quantity=body.quantity)
+
+    @app.post("/api/portfolios/{identifier}/holdings/{holding_id}/simulate-resale")
+    def simulate_resale(identifier: str, holding_id: str, quantity: int = Query(1, ge=1, le=100000)):
+        with database.session(write=True) as conn:
+            return PaperTrading(conn).simulate_resale(identifier, holding_id=holding_id, quantity=quantity)
+
+    @app.post("/api/portfolios/{identifier}/reset")
+    def reset_portfolio(identifier: str):
+        with database.session(write=True) as conn:
+            result = PaperTrading(conn).reset(identifier)
+            conn.execute("UPDATE paper_auto SET enabled=0,activated_at=? WHERE portfolio_id=?", (utc_now(), identifier))
+            return result
+
+    @app.get("/api/portfolios/{identifier}/report")
+    def portfolio_report(identifier: str, days: int = Query(7, ge=1, le=365)):
+        with database.session() as conn:
+            return PaperTrading(conn).report(identifier, days=days)
+
+    @app.put("/api/portfolios/{identifier}/automation")
+    def portfolio_automation(identifier: str, body: AutomationInput):
+        with database.session(write=True) as conn:
+            get_strategy(conn, body.strategy_id)
+            PaperTrading(conn).configure(identifier, strategy_id=body.strategy_id, auto_enabled=body.enabled)
+            at = utc_now()
+            conn.execute(
+                """INSERT INTO paper_auto(portfolio_id,strategy_id,enabled,activated_at) VALUES(?,?,?,?)
+                   ON CONFLICT(portfolio_id) DO UPDATE SET strategy_id=excluded.strategy_id,
+                   enabled=excluded.enabled,activated_at=excluded.activated_at""",
+                (identifier, body.strategy_id, body.enabled, at),
+            )
+            return {"portfolio_id": identifier, **body.model_dump(), "activated_at": at}
+
+    @app.get("/api/diagnostics")
+    def diagnostics():
+        with database.session() as conn:
+            return {
+                **status_object(conn), "database": {
+                    "integrity": conn.execute("PRAGMA quick_check").fetchone()[0],
+                    "schema_versions": [row[0] for row in conn.execute(
+                        "SELECT version FROM schema_migrations ORDER BY version"
+                    )],
+                }, "real_game_actions": False,
+            }
+
+    @app.get("/api/export")
+    def export():
+        with database.session() as conn:
+            data = {"version": VERSION, "mode": "demo" if config.demo else "production", "exported_at": utc_now()}
+            for table in ("catalog", "historical_sales", "aggregates", "listings", "listing_history",
+                          "watchlist", "notifications"):
+                data[table] = rows_dict(conn.execute("SELECT * FROM " + table))
+            data.update(settings=get_settings(conn), strategies=all_strategies(conn),
+                        opportunities=opportunity_rows(conn))
+            engine = PaperTrading(conn)
+            data["portfolios"] = [engine.get_portfolio(info["id"]) for info in engine.list_portfolios()]
+            return JSONResponse(data, headers={"Content-Disposition": 'attachment; filename="VEXORA-export.json"'})
+
+    @app.get("/api/backup")
+    def backup():
+        fd, name = tempfile.mkstemp(prefix="vexora-backup-", suffix=".sqlite3")
+        os.close(fd)
+        path = Path(name)
+        try:
+            database.backup(path)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        suffix = "-demo" if config.demo else ""
+        return FileResponse(path, media_type="application/vnd.sqlite3", filename=f"VEXORA{suffix}-backup.sqlite3",
+                            background=BackgroundTask(path.unlink, missing_ok=True))
+
+    ui_candidates = [
+        Path(os.environ["VEXORA_UI_DIR"]).expanduser() if os.environ.get("VEXORA_UI_DIR") else None,
+        BASE / "ui" / "dist",
+    ]
+    ui = next((candidate for candidate in ui_candidates if candidate and (candidate / "index.html").is_file()), None)
+    if ui:
+        app.mount("/", StaticFiles(directory=ui, html=True), name="desktop")
+    else:
+        @app.get("/", include_in_schema=False)
+        def headless():
+            return {"name": "VEXORA", "version": VERSION,
+                    "detail": "Интерфейс не собран. API доступен; см. README для сборки Svelte."}
+
+    return app
+
+
+app = create_app()

@@ -1,8 +1,13 @@
 name: VEXORA Windows build
 
-# Build and test downloadable artifacts; never publish a GitHub Release.
+# Windows artifacts on every successful build; publish the first RC only once.
 on:
   workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: "Publish v0.1.0-rc.1 if its tag and release do not yet exist"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -51,10 +56,83 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Cannot install Inno Setup.' }
           }
       - name: Build and smoke test Windows ZIP and setup
-        run: .\scripts\Build-Windows.ps1
+        run: |
+          $sha = (git rev-parse HEAD).Trim()
+          if ($sha -ne $env:GITHUB_SHA) { throw 'Checkout SHA differs from workflow SHA.' }
+          .\scripts\Build-Windows.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed.' }
+          Set-Content -LiteralPath 'dist/release/source-commit.txt' -Value $sha -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: VEXORA-Windows-x64
           path: dist/release/*
           if-no-files-found: error
           retention-days: 14
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: vexora-publish-v0.1.0-rc.1
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: VEXORA-Windows-x64
+          path: release-files
+      - name: Verify and publish first prerelease
+        shell: bash
+        working-directory: release-files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=v0.1.0-rc.1
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(tr -d '\r\n' < source-commit.txt)" == "$GITHUB_SHA" ]]
+          test -s VEXORA-0.1.0-Setup.exe
+          test -s VEXORA-0.1.0-Windows-x64.zip
+          expected=$(printf '%s\n' VEXORA-0.1.0-Setup.exe VEXORA-0.1.0-Windows-x64.zip | sort)
+          actual=$(tr -d '\r' < SHA256SUMS.txt | awk '{print $2}' | sort)
+          [[ "$actual" == "$expected" ]]
+          sha256sum --strict -c <(tr -d '\r' < SHA256SUMS.txt)
+
+          # GET failures are fatal. No fallback treating authorization or network
+          # failures as absence. Also respect an existing tag without a release.
+          existing_tag=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" \
+            --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")
+          existing_release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | .id")
+          if [[ -n "$existing_tag" || -n "$existing_release" ]]; then
+            echo "$tag already exists (tag or release); no creation, edits or overwrites."
+            exit 0
+          fi
+
+          # Atomically reserve a new lightweight tag on the exact tested commit.
+          # An unexpected competing tag creation fails rather than reusing it.
+          target=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" --jq '.object.sha')
+          [[ "$target" == "$GITHUB_SHA" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')" == "$GITHUB_SHA" ]]
+          cat > "$RUNNER_TEMP/vexora-rc.md" <<'NOTES'
+          Первый предварительный релиз VEXORA 0.1.0 для Windows x64.
+
+          - Setup.exe — установщик, ZIP — версия без установки. Распакуйте весь ZIP.
+          - SHA256SUMS.txt — контрольные суммы, source-commit.txt — проверенный коммит.
+          - Сборка прошла автоматические тесты Python и проверку упакованного EXE без GUI.
+          - Аналитическое ядро, ручные импорты, интерфейс, виртуальные портфели и Telegram (с настройкой собственного бота).
+          - Разрешённый API актуальных объявлений ещё не подтверждён. Реальный live-мониторинг не подключён. Демо изолировано.
+          - Реальные игровые покупки отсутствуют. Сборка не подписана цифровой подписью; это предварительная версия.
+          NOTES
+          gh release create "$tag" \
+            VEXORA-0.1.0-Setup.exe VEXORA-0.1.0-Windows-x64.zip SHA256SUMS.txt source-commit.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
+            --title 'VEXORA 0.1.0 RC1' --notes-file "$RUNNER_TEMP/vexora-rc.md"
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')" == "$GITHUB_SHA" ]]
+          [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '(.isPrerelease and (.isDraft | not))')" == true ]]
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url

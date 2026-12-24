@@ -29,12 +29,62 @@
     optimistic:'Меньшая задержка и более высокая оценка исполнения, не гарантия сделки.',
   }
   const readLocal = (key, fallback) => { try { return localStorage.getItem(key) ?? fallback } catch { return fallback } }
-  const writeLocal = (key, value) => { try { localStorage.setItem(key, value) } catch { /* Storage disabled */ } }
+  const embedded = window.parent !== window
+  const appearanceDefaults = {interface_mode:'simple',theme:'ice',optical:'standard',onboarding_completed:false}
+  const appearanceOptions = {interface_mode:['simple','advanced'],theme:['ice','lagoon','graphite'],optical:['standard','minimal']}
+  const legacyKeys = {interface_mode:'vexora.mode',theme:'vexora.theme',optical:'vexora.optical',onboarding_completed:'vexora.onboarding'}
+  let preferencesLoaded = $state(false)
+  let onboardingCompleted = $state(false)
+  let hydrationPromise = null
+  let preferenceQueue = Promise.resolve()
+  function validAppearance(key, value) {
+    return key === 'onboarding_completed' ? typeof value === 'boolean' : appearanceOptions[key]?.includes(value)
+  }
+  function normalizeAppearance(value) {
+    return Object.fromEntries(Object.entries(appearanceDefaults).map(([key,fallback]) => [key,validAppearance(key,value?.[key]) ? value[key] : fallback]))
+  }
+  function applyAppearance(value) {
+    const next = normalizeAppearance(value)
+    mode=next.interface_mode; theme=next.theme; optical=next.optical; onboardingCompleted=next.onboarding_completed
+  }
+  async function hydrateAppearance(saved) {
+    if (!hydrationPromise) hydrationPromise = (async () => {
+      let next = normalizeAppearance(saved)
+      if (!embedded && saved?.ui_preferences_migrated === false) {
+        const changes = {}; let hasLegacy = false
+        for (const [key,cacheKey] of Object.entries(legacyKeys)) {
+          const raw = readLocal(cacheKey,null)
+          const value = key === 'onboarding_completed' ? (raw === '1' ? true : null) : raw
+          if (!validAppearance(key,value)) continue
+          hasLegacy = true
+          // Explicit non-default durable preferences win over stale browser values.
+          if (next[key] === appearanceDefaults[key] && value !== next[key]) changes[key] = value
+        }
+        if (hasLegacy) {
+          try { next = normalizeAppearance(await request('/settings','PATCH',{...changes,ui_preferences_migrated:true})) }
+          catch { showToast('Не удалось перенести прежние настройки. Сохранённые данные не изменены.') }
+        }
+      }
+      applyAppearance(next); preferencesLoaded=true
+    })()
+    await hydrationPromise
+  }
+  // Serial writes preserve ordering on rapid palette/mode switches. Never save secrets.
+  function persistPreferences(values) {
+    const task = preferenceQueue.then(() => request('/settings','PATCH',{...values,ui_preferences_migrated:true}))
+    preferenceQueue = task.catch(() => {})
+    return task
+  }
+  async function rememberAppearance(changes) {
+    if (connection !== 'ready' || !preferencesLoaded) { showToast('Настройка изменена только для текущего окна. Ядро недоступно.'); return }
+    try { await persistPreferences(changes) }
+    catch { showToast('Настройка изменена только для текущего окна. Сохранение не удалось.') }
+  }
   const routeFromHash = () => { const id = location.hash.slice(1); return allIds.includes(id) ? id : 'overview' }
   let route = $state(routeFromHash())
-  let mode = $state(readLocal('vexora.mode','simple'))
-  let theme = $state(readLocal('vexora.theme','ice'))
-  let optical = $state(readLocal('vexora.optical','standard'))
+  let mode = $state(appearanceDefaults.interface_mode)
+  let theme = $state(appearanceDefaults.theme)
+  let optical = $state(appearanceDefaults.optical)
   let server = $state('Phoenix')
   let status = $state(null)
   let connection = $state('loading')
@@ -127,15 +177,13 @@
     window.scrollTo({ top: 0 })
     void loadView()
   }
-  function changePalette(value) { theme = value; writeLocal('vexora.theme', value) }
-  function changeOptical(value) { optical = value; writeLocal('vexora.optical', value) }
+  async function changePalette(value) { if (!validAppearance('theme',value)) return; theme = value; await rememberAppearance({theme:value}) }
+  async function changeOptical(value) { if (!validAppearance('optical',value)) return; optical = value; await rememberAppearance({optical:value}) }
   async function changeMode(value, save = true) {
-    mode = value; writeLocal('vexora.mode', value)
+    if (!validAppearance('interface_mode',value)) return
+    mode = value
     if (value === 'simple' && ['analytics','paper','strategies'].includes(route)) goto('overview')
-    if (save && connection === 'ready') {
-      try { await request('/settings','PATCH',{interface_mode:value}) }
-      catch (err) { showToast('Режим изменён в этом интерфейсе, но не сохранён на сервере.') }
-    }
+    if (save) await rememberAppearance({interface_mode:value})
   }
   function flagError(err) {
     if (err.status === 401 || err.status === 403) { connection = 'auth'; status = null }
@@ -144,6 +192,7 @@
   async function getStatus() {
     try {
       status = await request('/status')
+      await hydrateAppearance(status.settings)
       connection = 'ready'
       if (status.server && server !== status.server) { server = status.server; analytics = null }
       return true
@@ -203,7 +252,12 @@
         else portfolio = null
       }
     } catch (err) { if (id === routeEpoch) error = flagError(err) }
-    finally { if (id === routeEpoch) loading = false }
+    finally {
+      if (id === routeEpoch) {
+        loading = false
+        if (connection === 'ready' && preferencesLoaded && !onboardingCompleted && !modal) void openDialog('onboard')
+      }
+    }
   }
   async function loadAnalytics(itemId, epoch = routeEpoch) {
     analyticsItem = itemId
@@ -289,20 +343,22 @@
     if (!dialog?.open) dialog?.showModal()
   }
   function closeDialog() {
-    if (modal === 'onboard') writeLocal('vexora.onboarding','1')
     dialog?.close()
     modal = ''; modalItem = null; actionError = ''; authToken = ''
   }
-  async function finishOnboarding() {
+  async function finishOnboarding(skip = false) {
     await act(async () => {
-      if (onboardingServer.trim() && onboardingServer.trim() !== server) {
-        const selected = onboardingServer.trim()
-        await request('/settings','PATCH',{server:selected})
-        server = selected
+      const choices = {onboarding_completed:true,interface_mode:mode,theme,optical}
+      if (!skip) {
+        const selected=onboardingServer.trim()
+        if (!selected) throw new Error('Укажите сервер.')
+        choices.server=selected
       }
-      writeLocal('vexora.onboarding','1')
-      closeDialog()
-      await loadView()
+      const saved = await persistPreferences(choices)
+      if (saved?.onboarding_completed !== true) throw new Error('Не удалось подтвердить завершение настройки.')
+      applyAppearance(saved)
+      if (saved.server) server=saved.server
+      closeDialog(); await loadView()
     })
   }
   async function approveAuth() {
@@ -409,9 +465,9 @@
       const body = {
         server:String(settingsDraft.server).trim(), monitor_enabled:!!settingsDraft.monitor_enabled,
         poll_seconds:Number(settingsDraft.poll_seconds), fee_bps:numberOrNull(settingsDraft.fee_bps),
-        theme, interface_mode:mode,
+        theme, optical, interface_mode:mode,
       }
-      await request('/settings','PATCH',body); showToast('Настройки сохранены'); await loadView()
+      await persistPreferences(body); showToast('Настройки сохранены'); await loadView()
     })
   }
   async function importFile(event) {
@@ -484,9 +540,7 @@
     window.addEventListener('hashchange',switchRoute)
     window.addEventListener('pywebviewready',nativeRefresh)
     void nativeRefresh()
-    void loadView().then(() => {
-      if (connection === 'ready' && !readLocal('vexora.onboarding','') && !modal) void openDialog('onboard')
-    })
+    void loadView()
     pollHandle = setInterval(pollStatus, 20000)
     return () => {
       window.removeEventListener('hashchange',switchRoute)
@@ -793,17 +847,17 @@
 
   {#if toast}<div class="toast" role="status"><Icon name="info" size={18}/><span>{toast}</span><button class="icon-button" aria-label="Закрыть сообщение" onclick={() => toast=''}><Icon name="close" size={16}/></button></div>{/if}
 
-  <dialog bind:this={dialog} class="modal glass" onclose={() => { if (modal) closeDialog() }} aria-labelledby="dialog-title">
+  <dialog bind:this={dialog} class="modal glass" oncancel={(e) => { if (modal === 'onboard') { e.preventDefault(); void finishOnboarding(true) } }} onclose={() => { if (modal) closeDialog() }} aria-labelledby="dialog-title">
     {#if modal}
       <div class="modal-head"><div><span class="eyebrow">{modal==='onboard' ? 'ПЕРВЫЙ ЗАПУСК' : 'VEXORA / ' + server.toUpperCase()}</span><h2 id="dialog-title">{({
         onboard:'Добро пожаловать', auth:'Доступ к ядру', watch:'Настроить товар', opportunity:'Рыночная возможность', newPortfolio:'Новый портфель', buy:'Виртуальная покупка', sell:'Виртуальная продажа', reset:'Сброс портфеля', strategy:'Условия стратегии', deleteStrategy:'Удалить стратегию', import:'Импорт данных',
-      })[modal]}</h2></div><button class="icon-button" aria-label="Закрыть окно" onclick={closeDialog}><Icon name="close"/></button></div>
+      })[modal]}</h2></div><button class="icon-button" aria-label="Закрыть окно" onclick={() => modal === 'onboard' ? void finishOnboarding(true) : closeDialog()}><Icon name="close"/></button></div>
       {#if modal === 'onboard'}
         <div class="onboard-brand"><img src={LOGO} alt="" width="56" height="56"/><div><b>VEXORA</b><p>Data. Value. Insight.</p></div></div>
         <p class="modal-copy">VEXORA не покупает товары и не управляет игрой. Добавь данные, затем выбери товары для анализа.</p>
         <form class="modal-form" onsubmit={(e)=>{e.preventDefault();void finishOnboarding()}}>
           <label class="field">Сервер<input required maxlength="64" autocomplete="off" bind:value={onboardingServer}/></label>
-          <div class="choice-cards"><button type="button" class:chosen={isSimple} aria-pressed={isSimple} onclick={() => changeMode('simple')}><Icon name="overview"/><b>Простой</b><small>Избранное, сигналы и уведомления</small></button><button type="button" class:chosen={!isSimple} aria-pressed={!isSimple} onclick={() => changeMode('advanced')}><Icon name="analytics"/><b>Расширенный</b><small>Аналитика, настройки и симуляция</small></button></div>
+          <div class="choice-cards"><button type="button" class:chosen={isSimple} aria-pressed={isSimple} onclick={() => changeMode('simple',false)}><Icon name="overview"/><b>Простой</b><small>Избранное, сигналы и уведомления</small></button><button type="button" class:chosen={!isSimple} aria-pressed={!isSimple} onclick={() => changeMode('advanced',false)}><Icon name="analytics"/><b>Расширенный</b><small>Аналитика, настройки и симуляция</small></button></div>
           <button class="button primary" type="submit" disabled={busy}>Начать работу <Icon name="arrow" size={17}/></button>
         </form>
       {:else if modal === 'auth'}
@@ -830,10 +884,13 @@
           <div class="detail-list modal-details"><div><span>Актуальность</span><b>Не подтверждена · последнее наблюдение</b></div><div><span>Последняя известная цена</span><b>{money(listingReview.latest?.price)}</b></div></div>
           {#if listingReview.history?.length}<div class="table-wrap"><table><thead><tr><th>Наблюдение</th><th>Цена</th><th>Кол-во</th></tr></thead><tbody>{#each listingReview.history.slice(0,8) as row}<tr><td>{time(row.observed_at)}</td><td>{money(row.price)}</td><td>{number(row.quantity)}</td></tr>{/each}</tbody></table></div>{/if}
         {/if}
+        {#if embedded && safeImage(modalItem?.url ?? modalItem?.listing_url)}
+          <label class="field">Ссылка источника<input aria-label="Ссылка источника" readonly value={safeImage(modalItem?.url ?? modalItem?.listing_url)} onclick={(e) => e.currentTarget.select()}/><small>Скопируйте ссылку и откройте её в браузере. Встроенный модуль не создаёт всплывающие окна.</small></label>
+        {/if}
         <div class="modal-actions button-row">
           <button class="button secondary" disabled={busy} onclick={reviewListing}>Последнее наблюдение</button>
           <button class="button primary" onclick={() => openDialog(portfolios.length ? 'buy' : 'newPortfolio',modalItem)}><Icon name="wallet" size={17}/> В симуляцию</button>
-          <button class="button secondary" onclick={() => { const item=modalItem; closeDialog(); void startAnalytics(item) }}>История цен</button>{#if safeImage(modalItem?.url ?? modalItem?.listing_url)}<a class="button tertiary" href={safeImage(modalItem?.url ?? modalItem?.listing_url)} rel="noopener noreferrer" target="_blank"><Icon name="external" size={16}/> Источник</a>{/if}
+          <button class="button secondary" onclick={() => { const item=modalItem; closeDialog(); void startAnalytics(item) }}>История цен</button>{#if !embedded && safeImage(modalItem?.url ?? modalItem?.listing_url)}<a class="button tertiary" href={safeImage(modalItem?.url ?? modalItem?.listing_url)} rel="noopener noreferrer" target="_blank"><Icon name="external" size={16}/> Источник</a>{/if}
           <button class="button tertiary" disabled={busy} onclick={() => hideOpportunity(modalItem)}>{modalItem?.status==='ignored' ? 'Вернуть' : 'Игнорировать'}</button>
         </div>
       {:else if modal === 'newPortfolio'}

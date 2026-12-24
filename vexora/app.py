@@ -70,6 +70,9 @@ class SettingsInput(Input):
     fee_cap: Money | None = None
     theme: Annotated[str, Field(min_length=1, max_length=32, pattern="^[a-z0-9-]+$")] | None = None
     interface_mode: Literal["simple", "advanced"] | None = None
+    optical: Literal["standard", "minimal"] | None = None
+    onboarding_completed: Annotated[bool, Field(strict=True)] | None = None
+    ui_preferences_migrated: Annotated[bool, Field(strict=True)] | None = None
     windows_notifications: bool | None = None
     sound_enabled: bool | None = None
 
@@ -582,6 +585,10 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
         changes = body.model_dump(exclude_unset=True)
         if any(value is None for key, value in changes.items() if key not in {"fee_bps", "fee_cap"}):
             raise DataError("Только параметры комиссии могут быть null")
+        if changes.get("ui_preferences_migrated") is False:
+            raise DataError("Миграцию настроек интерфейса нельзя отменить")
+        if set(changes) & {"theme", "interface_mode", "optical", "onboarding_completed"}:
+            changes["ui_preferences_migrated"] = True
         with database.session(write=True) as conn:
             snapshot = set_settings(conn, changes)
             if changes.get("monitor_enabled") is True or set(changes) & {"fee_bps", "fee_cap", "server"}:

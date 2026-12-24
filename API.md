@@ -27,7 +27,7 @@ Core: Python 3.12+, FastAPI и SQLite. Desktop и Telegram используют 
 | GET | `/api/opportunities/{id}/listing` | Последнее наблюдение и журнал цен; `availability:"not_verified"` означает отсутствие проверки через официальный источник. Это не гарантирует, что товар всё ещё доступен. |
 | GET | `/api/notifications` | `limit,after_id`; с `after_id` порядок от старых к новым, без него наоборот. Числовой ID сохраняется для курсора Telegram. |
 | PATCH | `/api/notifications/{id}` | `{read:true|false}`. |
-| GET/PATCH | `/api/settings` | `server,monitor_enabled,poll_seconds,fee_bps,fee_cap,theme,interface_mode,windows_notifications,sound_enabled`. Интервал 60–3600 секунд; разрешённый источник может требовать большего. 100 bps = 1%. Комиссия null, пока не задана. |
+| GET/PATCH | `/api/settings` | `server,monitor_enabled,poll_seconds,fee_bps,fee_cap,theme,interface_mode,optical,onboarding_completed,ui_preferences_migrated,windows_notifications,sound_enabled`. Интервал 60–3600 секунд; разрешённый источник может требовать большего. 100 bps = 1%. Комиссия null, пока не задана. |
 | GET | `/api/diagnostics` | Статус, quick_check SQLite, версии миграций, `real_game_actions:false`. |
 | GET | `/api/export` | JSON-экспорт; нет секретов. |
 | GET | `/api/backup` | Согласованный снимок SQLite, включая портфели и настройки. Скачивайте только в доверенное место. |
@@ -121,3 +121,7 @@ Core: Python 3.12+, FastAPI и SQLite. Desktop и Telegram используют 
 
 Отдельная лицензия/VIP-проверка на этом этапе отсутствует; доступ означает
 штатное включение локального модуля, а не авторизацию NEXORA-аккаунта.
+
+### Долговечные настройки интерфейса (после RC3)
+
+`optical` (standard/minimal), `onboarding_completed` и `ui_preferences_migrated` (boolean) сохраняются в SQLite вместе с `theme` и `interface_mode`, доступны через GET/PATCH `/api/settings` и в `settings` ответа `/api/status`. Новые ключи добавляются только при отсутствии. Старый рабочий профиль с импортом, избранным или портфелем считается прошедшим первый запуск; пустой профиль и синтетические демоданные — нет. Явно сохранённое значение не перезаписывается. Маркер миграции становится true при явном сохранении оформления или первого запуска; он не сбрасывается, чтобы старый браузерный кэш не заменил даже сознательно выбранные значения по умолчанию. Демо изолировано.

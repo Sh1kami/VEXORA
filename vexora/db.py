@@ -17,6 +17,9 @@ DEFAULTS = {
     "fee_cap": None,
     "theme": "ice",
     "interface_mode": "simple",
+    "optical": "standard",
+    "onboarding_completed": False,
+    "ui_preferences_migrated": False,
     "windows_notifications": True,
     "sound_enabled": False,
 }
@@ -106,6 +109,15 @@ def _timestamp(value: str | None) -> str | None:
         raise DataError("Временная метка должна быть ISO 8601 с часовым поясом") from exc
 
 
+def _legacy_onboarding_completed(conn: sqlite3.Connection) -> bool:
+    """Infer prior use only from intentional production data, not demo seeds."""
+    if conn.execute("SELECT EXISTS(SELECT 1 FROM catalog WHERE source <> 'demo')").fetchone()[0] or conn.execute("SELECT EXISTS(SELECT 1 FROM watchlist)").fetchone()[0]:
+        return True
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_portfolios'").fetchone():
+        return bool(conn.execute("SELECT EXISTS(SELECT 1 FROM paper_portfolios)").fetchone()[0])
+    return False
+
+
 class Database:
     def __init__(self, path: Path, demo: bool = False):
         self.path = Path(path)
@@ -164,8 +176,12 @@ class Database:
             if existing and existing[0] != mode:
                 raise RuntimeError("Нельзя открывать базу демо в рабочем режиме или наоборот")
             tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('mode',?)", (mode,))
+            defaults = dict(DEFAULTS)
+            # Add absent keys only; preserve explicit false and all old choices.
+            if not self.demo and tx.execute("SELECT 1 FROM settings WHERE key='onboarding_completed'").fetchone() is None:
+                defaults["onboarding_completed"] = _legacy_onboarding_completed(tx)
             tx.executemany("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)",
-                           ((key, json_write(value)) for key, value in DEFAULTS.items()))
+                           ((key, json_write(value)) for key, value in defaults.items()))
             tx.executemany("INSERT OR IGNORE INTO strategies(id,name,preset,rules) VALUES(?,?,1,?)",
                            ((key, name, json_write(rules)) for key, (name, rules) in PRESETS.items()))
 

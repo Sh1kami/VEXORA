@@ -238,3 +238,69 @@ class APISmoke(unittest.TestCase):
             self.assertIsNone(details["evidence"]["current_min_price"])
             self.assertEqual(details["stats"]["sales_count"], 15)
             self.assertEqual(len(connected.get(f"/api/portfolios/{ident}").json()["history"]), 1)
+
+
+    def _legacy_copy(self, name):
+        backup = self.c.get('/api/backup')
+        self.assertEqual(backup.status_code, 200)
+        target = self.path.with_name(name)
+        target.write_bytes(backup.content)
+        with closing(sqlite3.connect(target)) as db, db:
+            db.execute("DELETE FROM settings WHERE key IN ('optical','onboarding_completed','ui_preferences_migrated')")
+        return target
+
+    def test_legacy_ui_defaults_preserve_old_settings_and_data(self):
+        empty = self._legacy_copy('legacy-empty.sqlite3')
+        with client(Config(empty, start_monitor=False)) as reopened:
+            self.assertFalse(reopened.get('/api/settings').json()['onboarding_completed'])
+        portfolio = self.c.post('/api/portfolios', json={'name':'Old portfolio','balance':123000}).json()
+        self.assertTrue(portfolio['id'])
+        only_portfolio = self._legacy_copy('legacy-portfolio.sqlite3')
+        with client(Config(only_portfolio, start_monitor=False)) as reopened:
+            self.assertTrue(reopened.get('/api/settings').json()['onboarding_completed'])
+        self.catalog(); self.watch()
+        self.assertEqual(self.c.patch('/api/settings',json={'theme':'lagoon','interface_mode':'advanced'}).status_code,200)
+        populated = self._legacy_copy('legacy-populated.sqlite3')
+        cfg = Config(populated, start_monitor=False)
+        with client(cfg) as reopened:
+            settings = reopened.get('/api/settings').json()
+            self.assertEqual((settings['theme'],settings['interface_mode'],settings['optical']),('lagoon','advanced','standard'))
+            self.assertTrue(settings['onboarding_completed'])
+            self.assertFalse(settings['ui_preferences_migrated'])
+            self.assertEqual(reopened.get('/api/catalog').json()[0]['item_id'],'r1')
+            self.assertEqual(reopened.get('/api/watchlist').json()[0]['item_id'],'r1')
+            self.assertEqual(reopened.get('/api/portfolios').json()[0]['id'],portfolio['id'])
+            self.assertEqual(reopened.patch('/api/settings',json={'onboarding_completed':False}).status_code,200)
+        with client(cfg) as reopened:
+            settings=reopened.get('/api/settings').json()
+            self.assertFalse(settings['onboarding_completed'])
+            self.assertTrue(settings['ui_preferences_migrated'])
+
+    def test_ui_preferences_validated_and_durable_across_embed_origins(self):
+        self.assertFalse(self.c.get('/api/settings').json()['onboarding_completed'])
+        for invalid in ({'optical':'other'},{'onboarding_completed':'true'},{'onboarding_completed':1},{'onboarding_completed':None},{'ui_preferences_migrated':False}):
+            self.assertEqual(self.c.patch('/api/settings',json=invalid).status_code,422)
+        prefs={'theme':'graphite','interface_mode':'advanced','optical':'minimal','onboarding_completed':True}
+        for port,token in ((8901,'a'*43),(8902,'b'*43)):
+            cfg=Config(self.path, api_token=token, allowed_hosts=('127.0.0.1',),embedded_parent_origin='http://tauri.localhost',start_monitor=False)
+            with TestClient(create_app(cfg),base_url=f'http://127.0.0.1:{port}',client=('127.0.0.1',12345)) as embedded:
+                headers={'Authorization':'Bearer '+token}
+                if port==8901:
+                    self.assertEqual(embedded.patch('/api/settings',headers=headers,json=prefs).status_code,200)
+                current=embedded.get('/api/status',headers=headers).json()['settings']
+                self.assertEqual({k:current[k] for k in prefs},prefs)
+                self.assertTrue(current['ui_preferences_migrated'])
+
+    def test_demo_ui_preferences_independent_and_seed_does_not_complete_onboarding(self):
+        cfg=Config(self.path.with_name('demo-ui.sqlite3'),demo=True,start_monitor=False)
+        with client(cfg) as demo:
+            settings=demo.get('/api/settings').json()
+            self.assertFalse(settings['onboarding_completed'])
+            self.assertFalse(settings['ui_preferences_migrated'])
+            self.assertGreater(len(demo.get('/api/catalog').json()),0)
+            self.assertEqual(demo.patch('/api/settings',json={'optical':'minimal','onboarding_completed':True}).status_code,200)
+        with client(cfg) as demo:
+            self.assertTrue(demo.get('/api/settings').json()['onboarding_completed'])
+            self.assertEqual(demo.get('/api/settings').json()['optical'],'minimal')
+        self.assertFalse(self.c.get('/api/settings').json()['onboarding_completed'])
+        self.assertEqual(self.c.get('/api/settings').json()['optical'],'standard')

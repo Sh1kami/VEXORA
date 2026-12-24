@@ -471,7 +471,8 @@ def match_catalog(conn,server: str,candidates: list[dict]) -> list[dict]:
     return [{**row,"matches":exact.get(normalized_name(row["name"]),[])[:20]} for row in candidates]
 
 
-def commit(conn, *,server:str,capture_hash:str,mode:str,observed_at:str,rows:list[dict]) -> dict:
+def commit(conn, *,server:str,capture_hash:str,mode:str,observed_at:str,rows:list[dict],
+           accepted_listing_ids:list[str]|None=None) -> dict:
     if not _HEX.fullmatch(capture_hash) or mode not in {"text","screenshot"}:
         raise DataError("Сначала выполните разбор снимка или текста.")
     source=SOURCE_SCREENSHOT if mode=="screenshot" else SOURCE_TEXT
@@ -521,7 +522,14 @@ def commit(conn, *,server:str,capture_hash:str,mode:str,observed_at:str,rows:lis
                         "price":price,"quantity":quantity,"observed_at":stamp,
                         "source":source,"variant":item.get("variant") or ""})
     normalized=normalize_records(records,"listings")
+    # Internal caller-only output for local post-commit alerts. A pre-existing
+    # CSV/replayed observation cannot masquerade as newly reviewed input.
+    new_ids = [] if accepted_listing_ids is None else [row["id"] for row in normalized
+        if not conn.execute("SELECT 1 FROM listing_history WHERE server=? AND source=? AND id=? AND observed_at=?",
+            (row["server"],row["source"],row["id"],row["observed_at"])).fetchone()]
     saved=ingest(conn,normalized,"listings")
+    if accepted_listing_ids is not None:
+        accepted_listing_ids.extend(new_ids)
     conn.execute("INSERT INTO manual_capture_imports(server,capture_hash,source,observed_at,imported_at,observations) VALUES(?,?,?,?,?,?)",
                  (server,capture_hash,source,stamp,utc_now(),saved["accepted"]))
     return {"accepted":saved["accepted"],"duplicate":saved["duplicate"]+duplicates,

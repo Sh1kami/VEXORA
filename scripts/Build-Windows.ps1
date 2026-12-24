@@ -276,6 +276,8 @@ try {
   & python @PyInstallerCommon --onedir --name VEXORA --distpath $Portable --workpath (Join-Path $Build 'work-onedir') --specpath $Build $NativeEntry
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $App 'VEXORA.exe'))) { throw 'Windows one-folder bundle was not built.' }
   Invoke-BundleSmokeTest -Exe (Join-Path $App 'VEXORA.exe') -WorkingDirectory $App
+  & python (Join-Path $PSScriptRoot 'smoke_screen_pipe.py') (Join-Path $App 'VEXORA.exe')
+  if ($LASTEXITCODE -ne 0) { throw 'Packaged one-folder screen OCR pipe smoke failed.' }
 
   # True single executable: Python, native modules, frontend, migrations and
   # assets are contained inside the exe and unpacked by its bootloader.
@@ -315,6 +317,8 @@ try {
     Write-Host "Single-file release executable passed isolated launch and core/UI smoke test."
     & python (Join-Path $PSScriptRoot 'Probe-PackagedOCR.py') $smokeExe
     if ($LASTEXITCODE -ne 0) { throw 'Direct packaged OCR probe or archive preflight failed.' }
+    & python (Join-Path $PSScriptRoot 'smoke_screen_pipe.py') $smokeExe
+    if ($LASTEXITCODE -ne 0) { throw 'Direct packaged single-file screen OCR pipe smoke failed.' }
     Invoke-BundleEmbeddedSmokeTest -Exe $smokeExe -SessionRoot (Join-Path $smokeRoot 'embedded') -TimeoutMs 180000
   } finally {
     foreach ($key in $envNames) {

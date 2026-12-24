@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 import hmac
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import secrets
@@ -16,9 +18,11 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, model_validator
 from starlette.background import BackgroundTask
 
 from .config import Config
@@ -29,6 +33,8 @@ from .db import (
 from .monitor import Monitor, analyze_item, evaluate_watchlist, opportunity_rows
 from . import ocr_import
 from .providers import ImportValidationError, MONEY_MAX, normalize_records, parse_csv
+from .telegram_local import LocalTelegramService, TelegramLocalError
+from .screen_monitor_api import attach_screen_monitor
 
 VERSION = "0.1.0"
 BASE = Path(__file__).resolve().parents[1]
@@ -156,6 +162,25 @@ class NotificationInput(Input):
     read: bool
 
 
+class TelegramProbeInput(Input):
+    token: Annotated[SecretStr, Field(min_length=10, max_length=200)]
+
+
+class TelegramEnabledInput(Input):
+    enabled: Annotated[bool, Field(strict=True)] | None = None
+    screen_alerts: Annotated[bool, Field(strict=True)] | None = None
+
+    @model_validator(mode="after")
+    def exactly_one(self):
+        if (self.enabled is None)==(self.screen_alerts is None):
+            raise ValueError("Измените один параметр Telegram")
+        return self
+
+
+class TelegramActionInput(Input):
+    pass
+
+
 class PortfolioInput(Input):
     name: SafeName
     balance: Money = Field(validation_alias=AliasChoices("balance", "initial_balance"))
@@ -222,7 +247,17 @@ class LocalAccess:
         api = req.url.path.startswith("/api/") or req.url.path == "/api"
         health = req.url.path == "/healthz"
         embedded = self.config.embedded_parent_origin is not None
-        if req.url.path.startswith("/api/ocr/"):
+        telegram_api = req.url.path == "/api/telegram" or req.url.path.startswith("/api/telegram/")
+        if telegram_api:
+            host_name = _request_host(host)
+            if not local or (host_name != "localhost" and not _loopback(host_name)):
+                await JSONResponse({"detail":"Настройка Telegram доступна только на локальном устройстве"},
+                                   status_code=403)(scope,receive,send)
+                return
+            if req.method in {"POST", "PATCH", "PUT"} and req.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                await JSONResponse({"detail":"Требуется запрос JSON"},status_code=415)(scope,receive,send)
+                return
+        if req.url.path.startswith("/api/ocr/") or req.url.path.startswith("/api/screen-monitor/") or req.url.path == "/api/screen-monitor":
             # User-selected screenshots never belong on a remote/VPS endpoint.
             # Check both socket peer and actual Host before parsing the body.
             host_name=_request_host(host)
@@ -324,12 +359,71 @@ class LocalAccess:
         )
 
 
-def create_app(config: Config | None = None, provider=None) -> FastAPI:
+def create_app(config: Config | None = None, provider=None, *, telegram_service=None, screen_provider_factory=None, screen_ocr_factory=None) -> FastAPI:
     from .paper import PaperError, PaperTrading
 
     config = config or Config.from_env()
     database = Database(config.db_path, config.demo)
     monitor = Monitor(database, provider)
+    # Separate credentials from SQLite/export/backups. Demo and externally
+    # managed env-bots cannot instantiate a second local pairing session.
+    telegram = None if config.demo or config.telegram_configured else (
+        telegram_service if telegram_service is not None else LocalTelegramService(
+            config.db_path.parent / f".{config.db_path.stem}-telegram"))
+
+    def telegram_status():
+        if telegram is None:
+            return {"available":False,"configured":bool(config.telegram_configured and not config.demo),
+                    "enabled":False,"bot_username":None,"pairing_pending":False,"pairing_expires_at":None,
+                    "reason":"Демо-режим: Telegram отключён." if config.demo else
+                        "Telegram настроен отдельным фоновым сервисом. Локальное подключение отключено.",
+                    "last_delivery":None,"external":bool(config.telegram_configured and not config.demo)}
+        return {**telegram.status(), "external":False}
+
+    def require_telegram():
+        if telegram is None:
+            raise HTTPException(403, "Локальная настройка Telegram недоступна в этом режиме.")
+        return telegram
+
+    def screen_alerts_enabled():
+        if telegram is None:
+            return False
+        with database.session() as conn:
+            return get_settings(conn).get("telegram_screen_alerts") is True
+
+    def set_screen_alerts(value: bool):
+        with database.session(write=True) as conn:
+            set_settings(conn,{"telegram_screen_alerts":value})
+
+    def telegram_ui_status(result=None):
+        return {**(telegram_status() if result is None else result),
+                "screen_alerts":screen_alerts_enabled(),"external":bool(config.telegram_configured and not config.demo)}
+
+    def screen_delivery_ticket():
+        # Called before the passive observation is committed, never in the UI.
+        if telegram is not None and screen_alerts_enabled():
+            return telegram.delivery_ticket()
+        return None
+
+    async def send_screen_alerts(records, ticket):
+        if telegram is None or ticket is None or not await asyncio.to_thread(screen_alerts_enabled):
+            return 0
+        # Defense in depth: the monitor already requires two consistent high-
+        # confidence observations of exact watched IDs. Never forward stale or
+        # low-confidence OCR rows, even if a future callback is misconfigured.
+        eligible=[]
+        now=datetime.now(timezone.utc)
+        for row in records:
+            try:
+                confidence=row.get("ocr_confidence")
+                captured=datetime.fromisoformat(row["observed_at"].replace("Z","+00:00"))
+                if (type(confidence) in (float,int) and math.isfinite(confidence) and 85<=confidence<=100
+                        and timedelta(0)<=now-captured<=timedelta(seconds=60)
+                        and row.get("source")=="manual:screen-monitor" and row.get("availability")=="unverified_snapshot"):
+                    eligible.append(row)
+            except (AttributeError,KeyError,ValueError,TypeError,OverflowError):
+                continue
+        return await telegram.notify_screen(eligible,ticket=ticket) if eligible else 0
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -349,6 +443,7 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
         try:
             yield
         finally:
+            await screen_monitor.shutdown()
             monitor.stop()
             if task:
                 try:
@@ -361,6 +456,25 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
     app.add_middleware(LocalAccess, config=config)
     app.state.database = database
     app.state.monitor = monitor
+    app.state.telegram = telegram
+    factories={}
+    if screen_provider_factory is not None: factories["provider_factory"]=screen_provider_factory
+    if screen_ocr_factory is not None: factories["ocr_factory"]=screen_ocr_factory
+    screen_monitor=attach_screen_monitor(app,database,config,notification_ticket=screen_delivery_ticket,
+                                         notification_callback=send_screen_alerts,**factories)
+    app.state.screen_monitor=screen_monitor
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(request, exc):
+        # FastAPI's default 422 echoes invalid input. Credentials must never
+        # appear even in schema/JSON parsing failures, including wrong types.
+        if request.url.path == "/api/telegram" or request.url.path.startswith("/api/telegram/"):
+            return JSONResponse({"detail":"Проверьте формат данных Telegram."}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
+
+    @app.exception_handler(TelegramLocalError)
+    def telegram_error(_request, exc):
+        return JSONResponse({"detail":exc.message, "code":exc.code}, status_code=400)
 
     @app.exception_handler(DataError)
     @app.exception_handler(ImportValidationError)
@@ -424,7 +538,7 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
                            getattr(monitor.provider, "reason", "Подключён разрешённый источник.")),
                 "capabilities": dict(caps),
             },
-            "telegram": {"configured": config.telegram_configured},
+            "telegram": {key: value for key, value in telegram_status().items() if key in {"configured", "enabled", "available", "external"}},
         }
 
     if config.embedded_parent_origin is not None:
@@ -569,6 +683,41 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
                 row["availability"] = detail.get("availability")
             return results
 
+    @app.get("/api/telegram")
+    def get_telegram():
+        return telegram_ui_status()
+
+    @app.post("/api/telegram/probe")
+    async def probe_telegram(body: TelegramProbeInput):
+        return telegram_ui_status(await require_telegram().probe(body.token.get_secret_value()))
+
+    @app.post("/api/telegram/pair")
+    async def pair_telegram(_body: TelegramActionInput):
+        return telegram_ui_status(await require_telegram().pair())
+
+    @app.patch("/api/telegram")
+    async def configure_telegram(body: TelegramEnabledInput):
+        service=require_telegram()
+        if body.enabled is not None:
+            return telegram_ui_status(await service.configure(body.enabled))
+        if not service.status()["configured"]:
+            raise HTTPException(409,"Сначала привяжите личный чат Telegram.")
+        # Invalidating an outstanding ticket closes the race with an observation
+        # queued before the user switched off passive alerts.
+        await asyncio.to_thread(set_screen_alerts,body.screen_alerts)
+        service.invalidate_delivery_ticket()
+        return telegram_ui_status()
+
+    @app.post("/api/telegram/test")
+    async def test_telegram(_body: TelegramActionInput):
+        return telegram_ui_status(await require_telegram().test())
+
+    @app.delete("/api/telegram")
+    async def disconnect_telegram():
+        result=await require_telegram().disconnect()
+        await asyncio.to_thread(set_screen_alerts,False)
+        return telegram_ui_status(result)
+
     @app.patch("/api/notifications/{identifier}")
     def mark_notification(identifier: int, body: NotificationInput):
         with database.session(write=True) as conn:
@@ -667,18 +816,53 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
                 (selected,result["capture_hash"])).fetchone())
         return result
 
-    @app.post("/api/ocr/commit")
-    def commit_capture(body: CaptureCommitInput):
+    def commit_reviewed_capture(body: CaptureCommitInput, queue_alerts: bool):
         if body.confirmed is not True:
             raise DataError("Проверьте строки и явно подтвердите импорт снимка.")
+        alert_rows = []
+        ids = [] if queue_alerts else None
         with database.session(write=True) as conn:
             selected=resolve_server(conn,body.server)
             if not hmac.compare_digest(body.preview_proof,capture_proof(selected,body.mode,body.capture_hash)):
                 raise DataError("Разбор снимка не подтверждён или ядро перезапустилось. Выполните разбор заново.")
+            watermark=conn.execute("SELECT COALESCE(MAX(id),0) FROM notifications").fetchone()[0] if queue_alerts else 0
             result=ocr_import.commit(conn,server=selected,
                 capture_hash=body.capture_hash,mode=body.mode,observed_at=body.observed_at,
-                rows=[row.model_dump() for row in body.rows])
+                rows=[row.model_dump() for row in body.rows],accepted_listing_ids=ids)
             result["new_events"]=evaluate_watchlist(conn) if result["accepted"] else 0
+            # evaluate_watchlist also rechecks older observations; only newly
+            # inserted exact listing IDs from this reviewed capture may push.
+            # A fresh snapshot (<=30 min) is still NOT a live listing or sale.
+            if ids and result["new_events"]:
+                source=ocr_import.SOURCE_SCREENSHOT if body.mode=="screenshot" else ocr_import.SOURCE_TEXT
+                matches=rows_dict(conn.execute(f"""SELECT n.id,n.title,n.message,o.source,o.observed_at,o.detail
+                    FROM notifications n JOIN opportunities o ON n.opportunity_id=o.id
+                    JOIN watchlist w ON w.server=o.server AND w.item_id=o.item_id
+                    WHERE n.id>? AND o.server=? AND o.source=? AND w.enabled=1
+                      AND o.status='active' AND o.price IS NOT NULL
+                      AND o.listing_id IN ({','.join('?' for _ in ids)}) ORDER BY n.id""",
+                    (watermark,selected,source,*ids)))
+                now=datetime.now(timezone.utc)
+                for row in matches:
+                    detail=json.loads(row["detail"])
+                    captured=datetime.fromisoformat(row["observed_at"].replace("Z","+00:00"))
+                    if detail.get("availability")!="unverified_snapshot" or not timedelta(0)<=now-captured<=timedelta(minutes=30):
+                        continue
+                    alert_rows.append({"id":row["id"],"title":row["title"],"source":row["source"],
+                        "availability":"unverified_snapshot","message":
+                        f"Ручное наблюдение: {captured.astimezone(timezone.utc):%d.%m.%Y %H:%M} UTC · "+row["message"]})
+        return result, alert_rows
+
+    @app.post("/api/ocr/commit")
+    async def commit_capture(body: CaptureCommitInput):
+        # No sends before the database transaction is committed. No blocking
+        # Telegram request in the OCR/UI response path; service dedupes claims.
+        ticket=telegram.delivery_ticket() if telegram is not None else None
+        result,alert_rows=await asyncio.to_thread(commit_reviewed_capture,body,ticket is not None)
+        if alert_rows:
+            result["telegram_alerts_queued"]=len(alert_rows)
+            return JSONResponse(result,background=BackgroundTask(telegram.notify_confirmed,alert_rows,ticket=ticket))
+        result["telegram_alerts_queued"]=0
         return result
 
     @app.post("/api/import")
@@ -688,6 +872,8 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
             supplied = row.get("source")
             row["source"] = ("manual" if not supplied or supplied == "manual" else
                              supplied if supplied.startswith("manual:") else f"manual:{supplied}")
+            if row["source"].casefold() in {ocr_import.SOURCE_SCREENSHOT,ocr_import.SOURCE_TEXT,"manual:screen-monitor"}:
+                raise DataError("Этот источник зарезервирован для встроенного наблюдения или подтверждённого разбора снимка.")
         with database.session(write=True) as conn:
             outcome = ingest(conn, data, body.kind)
             outcome["new_events"] = evaluate_watchlist(conn) if body.kind in {"listings", "sales"} else 0

@@ -74,5 +74,6 @@ class Config:
                         for value in os.environ.get("VEXORA_ALLOWED_HOSTS", "").split(",")
                         if value.strip() and "*" not in value)
             )),
-            telegram_configured=enabled(os.environ.get("VEXORA_TELEGRAM_CONFIGURED")),
+            telegram_configured=(enabled(os.environ.get("VEXORA_TELEGRAM_CONFIGURED")) or
+                                 bool(os.environ.get("VEXORA_TELEGRAM_TOKEN", "").strip())),
         )

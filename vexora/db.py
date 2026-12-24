@@ -26,6 +26,7 @@ DEFAULTS = {
     "ui_preferences_migrated": False,
     "windows_notifications": True,
     "sound_enabled": False,
+    "telegram_screen_alerts": False,
 }
 PRESETS = {
     "conservative": ("Консервативная", {

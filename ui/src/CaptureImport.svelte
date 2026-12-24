@@ -71,7 +71,7 @@
 
 <div class="capture-import">
   <p class="modal-copy"><b>Только ручной снимок или текст.</b> Вы сами выбираете файл. Анализ выполняется на этом компьютере; исходное изображение и распознанный текст не сохраняются после обработки. Нет доступа к игре, автоматического захвата экрана или действий с объявлениями.</p>
-  <div class="line-note compact"><Icon name="info" size={17}/> Записываются только проверенные наблюдения цен, не продажи и не доступность объявления в реальном времени. Сервер: <b>{server}</b>.</div>
+  <div class="line-note compact"><Icon name="info" size={17}/> Записываются только проверенные наблюдения цен, не продажи и не доступность объявления в реальном времени. Сервер: <b>{server}</b>. Если включён личный Telegram, новый подходящий сигнал после подтверждения может отправиться в привязанный чат.</div>
   <div class="segmented" aria-label="Способ ручного импорта">
     <button class:chosen={method==='text'} aria-pressed={method==='text'} onclick={()=>setMethod('text')} disabled={busy}>Текст с ценами</button>
     <button class:chosen={method==='image'} aria-pressed={method==='image'} onclick={()=>setMethod('image')} disabled={busy||!capability?.image}>Выбрать снимок</button>

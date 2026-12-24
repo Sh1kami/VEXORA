@@ -30,6 +30,12 @@ def _dispatch_ocr_worker(argv: list[str]) -> int:
 # resolves the user's data directory. The deliberately credential/profile-free
 # OCR subprocess is not a desktop or server process, especially on Windows
 # where Path.home() cannot resolve a profile without HOME variables.
+if __name__ == "__main__" and "--screen-ocr-worker" in sys.argv[1:]:
+    if sys.argv[1:] != ["--screen-ocr-worker"]:
+        sys.exit(3)
+    from vexora.screen_ocr_worker import run_pipe_worker
+    sys.exit(run_pipe_worker())
+
 if __name__ == "__main__" and any(
         arg.split("=",1)[0] in {"--ocr-worker","--ocr-session"} for arg in sys.argv[1:]):
     sys.exit(_dispatch_ocr_worker(sys.argv[1:]))

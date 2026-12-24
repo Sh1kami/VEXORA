@@ -217,3 +217,8 @@
 .app-shell[data-fx=off] :is(.button,.nav-item,.icon-button,.segmented button,.bottom-dock button){transition:none!important}
 .app-shell[data-fx=off] .fx-ripple{display:none!important}
 @media(prefers-reduced-motion:reduce),(forced-colors:active){.app-shell .fx-ripple{display:none!important}}
+
+/* Dedicated setup pages: the floating simple-mode dock must never cover the
+   final explanatory text or the last form controls at the scroll endpoint. */
+.app-shell.simple .page:is([data-route="telegram"],[data-route="monitor"]){padding-bottom:calc(138px + env(safe-area-inset-bottom,0px))}
+.app-shell.simple .page:is([data-route="telegram"],[data-route="monitor"]) :is(button,input,select,a){scroll-margin-bottom:110px}

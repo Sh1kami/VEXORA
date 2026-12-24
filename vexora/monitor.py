@@ -233,6 +233,8 @@ def evaluate_watchlist(conn: sqlite3.Connection, now: datetime | None = None) ->
         if category_rules and row["category"] not in category_rules or exceptions and row["item_id"] in exceptions:
             continue
         for listing in latest():
+            if listing["source"] == "manual:screen-monitor" and (now-_as_time(listing["observed_at"])).total_seconds() > 60:
+                continue
             if not is_snapshot(listing["source"]) and not listing["active"]:
                 continue
             listing.update(name=row["name"], category=row["category"],

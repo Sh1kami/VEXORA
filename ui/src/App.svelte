@@ -5,6 +5,8 @@
   import Optics from './Optics.svelte'
   import GlassSurfaces from './GlassSurfaces.svelte'
   import CaptureImport from './CaptureImport.svelte'
+  import TelegramSettings from './TelegramSettings.svelte'
+  import ScreenMonitor from './ScreenMonitor.svelte'
   import Empty from './Empty.svelte'
   import Chart from './Chart.svelte'
   import { request, setToken, download, query, subscribeHostFx } from './api.js'
@@ -15,10 +17,12 @@
     { id:'overview', text:'Главная', icon:'overview', short:'Главная', group:'Рабочая область' },
     { id:'catalog', text:'Каталог', icon:'catalog', short:'Каталог', group:'Рынок' },
     { id:'watchlist', text:'Избранное', icon:'star', short:'Избранное', group:'Рынок' },
+    { id:'monitor', text:'Монитор экрана', icon:'radar', short:'Монитор', group:'Рынок' },
     { id:'opportunities', text:'Возможности', icon:'radar', short:'Сделки', group:'Рынок' },
     { id:'analytics', text:'Аналитика', icon:'analytics', short:'Аналитика', group:'Рынок' },
     { id:'paper', text:'Виртуальный перекуп', icon:'wallet', short:'Симулятор', group:'Лаборатория' },
     { id:'strategies', text:'Стратегии', icon:'layers', short:'Стратегии', group:'Лаборатория' },
+    { id:'telegram', text:'Telegram', icon:'telegram', short:'Telegram', group:'Приложение' },
     { id:'settings', text:'Настройки', icon:'settings', short:'Настройки', group:'Приложение' },
   ]
   const simpleIds = ['overview','catalog','watchlist','opportunities','settings']
@@ -153,6 +157,7 @@
   let modeledOutcome = $state(null)
   let confirmedReset = $state(false)
   let settingsDraft = $state({})
+  let telegramSettings = $state(null)
 
   const demo = $derived(status?.mode === 'demo')
   const categories = $derived([...new Set(catalog.map((i) => i.category).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ru')))
@@ -247,6 +252,7 @@
         paper: { portfolios: '/portfolios', catalog: onServer('/catalog'), strategies: '/strategies' },
         strategies: { strategies: '/strategies' },
         settings: { settings: '/settings', diagnostics: '/diagnostics', servers: '/servers' },
+        telegram: { watchlist: onServer('/watchlist'), strategies: '/strategies', ...(localCapture?{telegramSettings:'/telegram'}:{}) },
         notifications: { notifications: '/notifications' },
       }[visible] ?? {}
       if (!calls.notifications) calls.notifications = '/notifications'
@@ -264,6 +270,7 @@
         }
       }
       if (results.notifications) notifications = results.notifications
+      if (results.telegramSettings) telegramSettings = results.telegramSettings
       if (results.strategies) strategies = results.strategies
       if (results.settings) { settings = results.settings; settingsDraft = { ...settings } }
       if (results.servers) availableServers = Array.isArray(results.servers) ? results.servers : results.servers.servers ?? []
@@ -673,7 +680,7 @@
     </aside>
   {/if}
 
-  <main id="main" class="page" tabindex="-1">
+  <main id="main" class="page" data-route={route} tabindex="-1">
     {#if demo}
       <div class="notice demo-notice"><Icon name="layers" size={17}/><p><b>Демо-режим.</b> Примеры помечены как демонстрационные и отделены от ваших данных.</p></div>
     {/if}
@@ -720,7 +727,8 @@
           <div class="source-list">
             <div class="source-row"><span class="source-icon"><Icon name="database" size={18}/></span><div><b>Каталог и продажи</b><span>{demo ? 'Демонстрационные записи' : 'Ручной импорт'}</span></div><span class="status-dot" class:online={connection==='ready'}></span></div>
             <div class="source-row"><span class="source-icon"><Icon name="pulse" size={18}/></span><div><b>Live-объявления</b><span>{demo ? 'Демо · не реальный рынок' : liveEnabled ? 'Подключены' : 'Не подключены'}</span></div><span class="status-dot" class:online={!demo && liveEnabled}></span></div>
-            <div class="source-row"><span class="source-icon"><Icon name="telegram" size={18}/></span><div><b>Telegram</b><span>{status?.telegram?.configured ? 'Настроен' : 'Не настроен'}</span></div><span class="status-dot" class:online={status?.telegram?.configured}></span></div>
+            {#if localCapture&&!demo}<div class="source-row"><span class="source-icon"><Icon name="radar" size={18}/></span><div><b>Монитор экрана</b><span>Локально · запуск вручную</span></div><button class="icon-button" aria-label="Настройка монитора экрана" title="Настройка монитора экрана" onclick={()=>goto('monitor')}><Icon name="chevron" size={16}/></button></div>{/if}
+            <div class="source-row"><span class="source-icon"><Icon name="telegram" size={18}/></span><div><b>Telegram</b><span>{status?.telegram?.external?'Внешний сервис':status?.telegram?.enabled?'Уведомления включены':status?.telegram?.configured?'Чат привязан':'Личный бот не настроен'}</span></div><button class="icon-button" aria-label="Настройка Telegram" title="Настройка Telegram" onclick={()=>goto('telegram')}><Icon name="chevron" size={16}/></button></div>
           </div>
           {#if !isSimple}<div class="panel-spacer"></div><button class="button tertiary source-action" onclick={() => openDialog('import')}><Icon name="upload" size={16}/> Импортировать данные</button>{/if}
         </section>
@@ -736,11 +744,13 @@
             paper:'Виртуальный баланс и сделки. Реальные действия в игре не выполняются.',
             strategies:'Правила отбора сигналов и сценарии оценки.',
             settings:'Источники, интерфейс и локальные данные.',
+            telegram:'Личный бот для уведомлений о подходящих рыночных наблюдениях.',
+            monitor:'Локальное распознавание видимых цен в выбранной области рынка, только после ручного запуска.',
             notifications:'События, сохранённые в центре уведомлений VEXORA.',
           })[route]}</p>
         </div>
         <div class="page-title-actions">
-          {#if route === 'catalog'}{#if localCapture&&!demo}<button class="button secondary" onclick={() => openDialog('capture')}><Icon name="upload" size={17}/> Снимок рынка</button>{/if}<button class="button secondary" onclick={() => openDialog('import')}><Icon name="upload" size={17}/> Импорт</button>{/if}
+          {#if route === 'catalog'}{#if localCapture&&!demo}<button class="button secondary" onclick={() => openDialog('capture')}><Icon name="upload" size={17}/> Снимок рынка</button><button class="button secondary" onclick={()=>goto('monitor')}><Icon name="radar" size={17}/> Монитор экрана</button>{/if}<button class="button secondary" onclick={() => openDialog('import')}><Icon name="upload" size={17}/> Импорт</button>{/if}
           {#if route === 'paper'}<button class="button primary" onclick={() => openDialog('newPortfolio')}><Icon name="plus" size={17}/> Портфель</button>{/if}
           {#if route === 'strategies'}<button class="button primary" onclick={() => openDialog('strategy')}><Icon name="plus" size={17}/> Стратегия</button>{/if}
           {#if route === 'watchlist'}<button class="button primary" onclick={() => goto('catalog')}><Icon name="plus" size={17}/> Добавить товар</button>{/if}
@@ -876,6 +886,10 @@
               {/each}</tbody></table></div>
           {:else}<Empty icon="layers" title="Нет сохранённых стратегий" description="Настройки стратегии влияют только на сигналы и виртуальную оценку." action="Создать стратегию" onclick={() => openDialog('strategy')}/>{/if}
         </section>
+      {:else if route === 'monitor'}
+        <ScreenMonitor {server} {demo} local={localCapture} {connection}/>
+      {:else if route === 'telegram'}
+        <TelegramSettings status={telegramSettings} local={localCapture} {demo} {connection} {server} {watchlist} {strategies} onState={(value)=>{telegramSettings=value;void getStatus()}} onWatchlist={()=>goto('watchlist')} onMonitor={()=>goto('monitor')}/>
       {:else if route === 'settings'}
         <div class="settings-grid">
           <section class="panel content-panel settings-panel">
@@ -887,6 +901,7 @@
                 <label class="field">Комиссия, базисных пунктов<input type="number" min="0" max="10000" bind:value={settingsDraft.fee_bps} placeholder="Не задана"/><small>100 б.п. = 1%. Вводите подтверждённую комиссию.</small></label>
                 <label class="checkbox"><input type="checkbox" bind:checked={settingsDraft.monitor_enabled}/> Мониторинг включён</label>
                 <button class="button primary" type="submit" disabled={busy}><Icon name="check" size={17}/> Сохранить</button>
+                {#if localCapture&&!demo}<button class="button secondary" type="button" onclick={()=>goto('monitor')}><Icon name="radar" size={17}/> Настройка монитора экрана</button>{/if}
               </form>
             {:else}<div class="settings-fields muted">Настройки доступны после подключения к ядру.</div>{/if}
           </section>
@@ -922,14 +937,14 @@
               <div><span>Telegram</span><b>{status?.telegram?.configured ? 'Настроен' : 'Не настроен'}</b></div>
               {#if status?.monitor?.last_error}<div><span>Ошибка мониторинга</span><b class="danger">{status.monitor.last_error}</b></div>{/if}
               </div>
-              <div class="line-note compact"><Icon name="info" size={17}/> Токен Telegram и список разрешённых ID настраиваются у фонового сервиса, а не сохраняются в интерфейсе.</div>
+              <div class="line-note compact"><Icon name="shield" size={17}/> Личный Telegram подключается в отдельном разделе и хранит токен защищённо на этом компьютере.</div><button class="button secondary" onclick={()=>goto('telegram')}><Icon name="telegram" size={17}/> Настройка Telegram</button>
               {#if diagnostics}<details class="diagnostic-details"><summary>Технические подробности</summary><pre>{JSON.stringify(diagnostics,null,2)}</pre></details>{/if}
               <div class="button-row"><button class="button tertiary" disabled={busy || connection !== 'ready'} onclick={pauseResume}>{status?.monitor?.enabled ? 'Приостановить' : 'Включить'} мониторинг</button><button class="button tertiary" onclick={loadView}><Icon name="refresh" size={16}/> Обновить</button></div>
             </div>
           </section>
         </div>
       {:else if route === 'notifications'}
-        <section class="panel content-panel">
+        <section class="panel content-panel"><div class="panel-head"><div><div class="eyebrow">ЛИЧНЫЕ ОПОВЕЩЕНИЯ</div><h2>Уведомления VEXORA</h2></div><button class="button secondary" onclick={()=>goto('telegram')}><Icon name="telegram" size={17}/> Telegram</button></div>
           {#if notifications.length}
             <div class="compact-list notifications-list">
               {#each notifications as n (n.id)}

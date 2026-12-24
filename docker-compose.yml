@@ -1,0 +1,62 @@
+# A single business DB and core. Telegram gets a separate delivery-state volume.
+services:
+  core:
+    image: vexora:local
+    build: .
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:${VEXORA_PORT:-8765}:8765"
+    environment:
+      VEXORA_DATA_DIR: /data
+      VEXORA_API_TOKEN: "${VEXORA_API_TOKEN:?Set VEXORA_API_TOKEN in .env}"
+      VEXORA_ALLOWED_HOSTS: "core,${VEXORA_ALLOWED_HOSTS:-}"
+      VEXORA_DEMO: "${VEXORA_DEMO:-0}"
+      VEXORA_TELEGRAM_CONFIGURED: "${VEXORA_TELEGRAM_CONFIGURED:-0}"
+    volumes:
+      - vexora-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os,urllib.request;
+          r=urllib.request.Request('http://127.0.0.1:8765/api/status',
+          headers={'Authorization':'Bearer '+os.environ['VEXORA_API_TOKEN']});
+          urllib.request.urlopen(r,timeout=4).close()
+      interval: 20s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: ["ALL"]
+  telegram:
+    image: vexora:local
+    restart: unless-stopped
+    init: true
+    profiles: ["telegram"]
+    depends_on:
+      core:
+        condition: service_healthy
+    command: ["python","-m","vexora.telegram_bot"]
+    environment:
+      VEXORA_CORE_URL: http://core:8765
+      VEXORA_CORE_ALLOW_HTTP: "1"
+      VEXORA_API_TOKEN: "${VEXORA_API_TOKEN:?Set VEXORA_API_TOKEN in .env}"
+      VEXORA_TELEGRAM_TOKEN: "${VEXORA_TELEGRAM_TOKEN:-}"
+      VEXORA_TELEGRAM_ALLOWED_IDS: "${VEXORA_TELEGRAM_ALLOWED_IDS:-}"
+      VEXORA_TELEGRAM_TIMEZONE: "${VEXORA_TELEGRAM_TIMEZONE:-UTC}"
+      VEXORA_TELEGRAM_REPORT_HOUR: "${VEXORA_TELEGRAM_REPORT_HOUR:-20}"
+      VEXORA_TELEGRAM_ALLOW_DEMO: "${VEXORA_TELEGRAM_ALLOW_DEMO:-0}"
+      VEXORA_TELEGRAM_STATE_DB: /telegram-state/state.sqlite3
+    volumes:
+      - telegram-state:/telegram-state
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: ["ALL"]
+
+volumes:
+  vexora-data:
+  telegram-state:

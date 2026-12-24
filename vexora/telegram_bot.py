@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import ipaddress
 import logging
+import math
 import os
 import re
 import secrets
@@ -135,8 +136,11 @@ class Telegram:
     def __init__(self, token: str, client: httpx.AsyncClient) -> None:
         self.base = "https://api.telegram.org/bot" + token + "/"
         self.client = client
+        self.blocked_until = 0.0
 
     async def call(self, method: str, **data: Any) -> Any:
+        while (remaining := self.blocked_until - time.monotonic()) > 0:
+            await asyncio.sleep(remaining)
         try:
             res = await self.client.post(
                 self.base + method, json=data, timeout=45 if method == "getUpdates" else 12,
@@ -156,11 +160,14 @@ class Telegram:
             return value.get("result")
         parameters = value.get("parameters")
         retry_after = parameters.get("retry_after", 0) if isinstance(parameters, dict) else 0
-        if type(retry_after) not in (int, float):
+        if type(retry_after) not in (int, float) or not math.isfinite(retry_after) or retry_after < 0:
             retry_after = 0
         code = value.get("error_code")
         status = code if type(code) is int else res.status_code
-        raise ServiceError("Telegram", status, retry_after=max(0, min(retry_after, 3600)), uncertain=status >= 500)
+        if status == 429:
+            retry_after = retry_after or 30
+            self.blocked_until = max(self.blocked_until, time.monotonic() + retry_after)
+        raise ServiceError("Telegram", status, retry_after=retry_after, uncertain=status >= 500)
 
     async def send(self, uid: int, body: str, keyboard: list[list[dict]] | None = None, *, photo: str | None = None) -> Any:
         # Plain text: item names and imported metadata cannot inject markup.
@@ -399,22 +406,37 @@ def count_line(r: dict) -> str:
 
 def opportunity_text(r: dict) -> str:
     labels = {
-        "underpriced": "Цена ниже рынка", "price_drop": "Снижение цены",
+        "new_below_market": "Цена ниже рынка", "price_drop": "Снижение цены",
         "anomaly": "Аномально низкая цена", "target_price": "Целевая цена",
-        "rare_listing": "Редкий товар", "market_move": "Изменение рынка",
+        "rare_available": "Редкий товар", "market_shift": "Изменение рынка",
     }
-    k = r.get("kind") or r.get("event")
-    det = r.get("detected_at") or r.get("observed_at")
-    return (
-        f"{labels.get(k, 'Возможность')} · {clean(r.get('name', r.get('item_id')))}\n"
-        f"Сервер: {clean(r.get('server'))}\n"
-        f"Предложение: {money(r.get('price'))} · оценка рынка: {money(r.get('market_price'))}\n"
-        f"Скидка: {clean(r.get('discount_pct'))}% · расчётная чистая прибыль: {money(r.get('net_profit'))}\n"
-        f"Достоверность: {clean(r.get('confidence'))}\n"
-        f"Источник: {clean(r.get('source'))} · обнаружено: {clean(det)}\n"
-        f"ID объявления: {clean(r.get('listing_id'))}\n"
-        "Проверьте объявление перед решением. Оценка не гарантирует сделку."
-    )
+    kind = r.get("kind") or r.get("event")
+    detail = field(r, "detail", {})
+    observed = r.get("observed_at")
+    detected = r.get("detected_at")
+    confidence = r.get("confidence")
+    discount = r.get("discount_pct")
+    priority = r.get("priority") or field(detail, "priority")
+    header = "⚠ " if priority == "high" else ""
+    title = f"{header}{labels.get(kind, 'Возможность')} · {clean(r.get('name', r.get('item_id')))}"
+    lines = [title, f"Сервер: {clean(r.get('server'))}"]
+    if r.get("price") is not None:
+        lines.append(f"Предложение: {money(r.get('price'))} · оценка рынка: {money(r.get('market_price'))}")
+        lines.append(f"Скидка: {clean(discount) + '%' if discount is not None else '—'} · расчётная чистая прибыль: {money(r.get('net_profit'))}")
+    elif r.get("market_price") is not None:
+        lines.append(f"Рыночная оценка: {money(r.get('market_price'))}")
+    if confidence is not None:
+        lines.append(f"Достоверность: {clean(confidence)}/100")
+    if (rate := field(field(detail, "liquidity"), "sales_per_day_7d")) is not None:
+        lines.append(f"Ликвидность за неделю: {clean(rate)} продаж/сутки")
+    lines += [
+        f"Источник: {clean(r.get('source'))}",
+        f"Наблюдение: {clean(observed)} · обнаружено: {clean(detected)}",
+    ]
+    if r.get("listing_id") is not None:
+        lines += [f"ID объявления: {clean(r.get('listing_id'))}",
+                  "Проверьте объявление перед решением. Оценка не гарантирует сделку."]
+    return "\n".join(lines)
 
 
 HELP = """VEXORA · справка

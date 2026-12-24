@@ -22,3 +22,6 @@ data/
 *.exe
 *.msi
 *.zip
+
+# Generated visual QA screenshots (included in source delivery ZIP).
+ui/screenshots/

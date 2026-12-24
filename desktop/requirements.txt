@@ -1,0 +1,4 @@
+# Native Windows runtime for the bundled launcher. The web core runs without these.
+pywebview>=6.0,<7; sys_platform == "win32"
+pystray==0.19.5; sys_platform == "win32"
+Pillow>=11,<14; sys_platform == "win32"

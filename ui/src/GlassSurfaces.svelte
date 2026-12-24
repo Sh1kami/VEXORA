@@ -34,8 +34,8 @@
         // readable even at the lowest permitted material opacity.
         const alpha=node.matches('.modal')?Math.max(.78,opacity/100):opacity/100
         const options={tone:'dark',tint:'rgb('+tint+' / '+alpha+')',bezel:18,depth:24,gap:8,
-                       ior:1.52,blur:blur*.115,saturate:1.28,rainbow:0,shine:.64,glow:.10,
-                       shade:.14,profile:'round',canvas:false}
+                       ior:1.52,blur:blur*.115,saturate:1.28,rainbow:0,shine:.16,glow:.045,
+                       rim:.8,back:.22,side:.14,light:325,shade:.07,profile:'round',canvas:false}
         const signature=JSON.stringify(options)
         if(attached.get(node)===signature)continue
         try { glass(node,options);attached.set(node,signature) }

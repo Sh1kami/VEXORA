@@ -27,7 +27,7 @@ Core: Python 3.12+, FastAPI и SQLite. Desktop и Telegram используют 
 | GET | `/api/opportunities/{id}/listing` | Последнее наблюдение и журнал цен; `availability:"not_verified"` означает отсутствие проверки через официальный источник. Это не гарантирует, что товар всё ещё доступен. |
 | GET | `/api/notifications` | `limit,after_id`; с `after_id` порядок от старых к новым, без него наоборот. Числовой ID сохраняется для курсора Telegram. |
 | PATCH | `/api/notifications/{id}` | `{read:true|false}`. |
-| GET/PATCH | `/api/settings` | `server,monitor_enabled,poll_seconds,fee_bps,fee_cap,theme,interface_mode,optical,glass_opacity,glass_blur,glass_glow,onboarding_completed,ui_preferences_migrated,windows_notifications,sound_enabled`. Интервал 60–3600 секунд; разрешённый источник может требовать большего. 100 bps = 1%. Комиссия null, пока не задана. |
+| GET/PATCH | `/api/settings` | `server,monitor_enabled,poll_seconds,fee_bps,fee_cap,theme,interface_mode,optical,glass_opacity,glass_blur,glass_glow,visual_fx,onboarding_completed,ui_preferences_migrated,windows_notifications,sound_enabled`. Интервал 60–3600 секунд; разрешённый источник может требовать большего. 100 bps = 1%. Комиссия null, пока не задана. |
 | GET | `/api/diagnostics` | Статус, quick_check SQLite, версии миграций, `real_game_actions:false`. |
 | GET | `/api/export` | JSON-экспорт; нет секретов. |
 | GET | `/api/backup` | Согласованный снимок SQLite, включая портфели и настройки. Скачивайте только в доверенное место. |
@@ -126,4 +126,19 @@ Core: Python 3.12+, FastAPI и SQLite. Desktop и Telegram используют 
 
 `optical` (standard/minimal), `onboarding_completed` и `ui_preferences_migrated` (boolean) сохраняются в SQLite вместе с `theme` и `interface_mode`, доступны через GET/PATCH `/api/settings` и в `settings` ответа `/api/status`. Новые ключи добавляются только при отсутствии. Старый рабочий профиль с импортом, избранным или портфелем считается прошедшим первый запуск; пустой профиль и синтетические демоданные — нет. Явно сохранённое значение не перезаписывается. Маркер миграции становится true при явном сохранении оформления или первого запуска; он не сбрасывается, чтобы старый браузерный кэш не заменил даже сознательно выбранные значения по умолчанию. Демо изолировано.
 
-Настройки материала: `glass_opacity` — целое 30–90 (55 по умолчанию, непрозрачность панелей), `glass_blur` — целое 0–100 (65 по умолчанию), `glass_glow` — boolean (true). Значения проверяются строго, null не разрешён. В матовом режиме параметры сохраняются, но оптическое размытие и свет при движении курсора не применяются. Новый набор ключей присутствует в GET/PATCH `/api/settings` и `/api/status.settings`; прежние данные, тема, режим и онбординг не заменяются.
+Настройки материала: `glass_opacity` — целое 30–90 (55 по умолчанию, непрозрачность панелей), `glass_blur` — целое 0–100 (65 по умолчанию), `glass_glow` — boolean (true), `visual_fx` — независимый мастер декоративных эффектов (boolean, true). Значения проверяются строго, null не разрешён. В матовом режиме параметры сохраняются, но оптическое размытие и свет при движении курсора не применяются. Новый набор ключей присутствует в GET/PATCH `/api/settings` и `/api/status.settings`; прежние данные, тема, режим и онбординг не заменяются.
+
+### Импорт выбранного снимка / текста (строго локальный)
+`GET /api/ocr/capabilities` показывает проверенную доступность встроенного (`bundled-tesseract`) или установленного (`system-tesseract`) локального OCR и языки.
+`POST /api/ocr/preview`: `{server, text}` или `{server, image_base64}` (PNG, JPEG, WebP
+до 3 МБ, 16 Мп). Возвращает кандидатов, распознанный текст, непрочитанные строки и
+хеш снимка; **не сохраняет** изображения, распознанный текст или кандидатов в базе; временный обмен с изолированным встроенным OCR-процессом удаляется после выполнения.
+`POST /api/ocr/commit`: `{server, capture_hash, preview_proof, mode, observed_at, confirmed: true, rows:[{name,item_id,price,quantity}]}`.
+Требуется явное подтверждение, исходное время с часовым поясом, выбранные
+строки и проверенные целые цены. `item_id` необязателен: при единственном точном
+совпадении имени используется карточка каталога, иначе создаётся ручной ID
+(если вариантов несколько, пользователь должен выбрать ID).
+Повторный импорт идентичного изображения (пиксельный SHA-256) или нормализованного
+текста на том же сервере не создаёт новых наблюдений. Источник — `manual:screenshot-ocr`
+или `manual:ocr-text`, доступность не подтверждена, продажи и live-данные не создаются.
+Доступ к этим маршрутам запрещён удалённым клиентам, не-localhost Host и демо.

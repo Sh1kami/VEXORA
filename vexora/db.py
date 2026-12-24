@@ -21,6 +21,7 @@ DEFAULTS = {
     "glass_opacity": 55,
     "glass_blur": 65,
     "glass_glow": True,
+    "visual_fx": True,
     "onboarding_completed": False,
     "ui_preferences_migrated": False,
     "windows_notifications": True,

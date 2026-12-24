@@ -22,7 +22,8 @@ test('accepts only exact parent window/origin and authenticates using in-memory 
     return options.headers.Authorization === 'Bearer ' + token
       ? Response.json({mode: 'production'}) : Response.json({detail: 'auth'}, {status: 401})
   }
-  const {initializeEmbeddedAuth} = await import('../src/api.js')
+  const {initializeEmbeddedAuth,subscribeHostFx} = await import('../src/api.js')
+  const fx=[]; const unsubscribe=subscribeHostFx(value=>fx.push(value))
   const promise = initializeEmbeddedAuth()
   // Let fake fetch/Response.json settle.
   for (let n = 0; n < 100 && !receive; n++) await nextTick()
@@ -32,12 +33,24 @@ test('accepts only exact parent window/origin and authenticates using in-memory 
   await receive({source: {}, origin, data: auth})
   await receive({source: parent, origin: 'http://evil.example', data: auth})
   await receive({source: parent, origin, data: {type: 'vexora:auth', protocol: 1, token: 'weak'}})
+  await receive({source:parent,origin,data:{type:'vexora:host-appearance',protocol:1,visual_fx:false}})
+  assert.deepEqual(fx,[null])
   assert.equal(requests.length, 0)
   await receive({source: parent, origin, data: {...auth, token: randomBytes(32).toString('base64url')}})
   assert.equal(sent.some(row => row.msg.type === 'vexora:authenticated'), false)
   await receive({source: parent, origin, data: auth})
   assert.equal(await promise, true)
-  assert.equal(receive, null)
+  assert.ok(receive) // authenticated host appearance listener replaces auth
+  const off={type:'vexora:host-appearance',protocol:1,visual_fx:false}
+  await receive({source:{},origin,data:off})
+  await receive({source:parent,origin:'http://evil.example',data:off})
+  await receive({source:parent,origin,data:{...off,visual_fx:'false'}})
+  await receive({source:parent,origin,data:{...off,token:'nope'}})
+  assert.deepEqual(fx,[null])
+  await receive({source:parent,origin,data:off})
+  await receive({source:parent,origin,data:{...off,visual_fx:true}})
+  assert.deepEqual(fx,[null,false,true])
+  unsubscribe()
   assert.equal(requests.length, 2)
   assert.deepEqual(sent.at(-1), {msg: {type: 'vexora:authenticated', protocol:1}, target: origin})
   assert.equal(JSON.stringify(sent).includes(token), false)

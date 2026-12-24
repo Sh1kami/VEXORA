@@ -1,0 +1,26 @@
+{
+  "wheel": {
+    "name": "tesserocr-2.13.0-cp312-cp312-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/29/85/a830f1af6c24f8bf11d6ef6c650a8b4bd4536af2a93f1f082489189dd1b7/tesserocr-2.13.0-cp312-cp312-win_amd64.whl",
+    "size": 23168383,
+    "sha256": "2659f0ebd5b203e976a738140e1f9ccb25bb22cb672aa6a6efb809ae348551fd"
+  },
+  "models_commit": "65727574dfcd264acbb0c3e07860e4e9e9b22185",
+  "models": [
+    {
+      "name": "eng.traineddata",
+      "size": 4113088,
+      "sha256": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"
+    },
+    {
+      "name": "rus.traineddata",
+      "size": 3861738,
+      "sha256": "e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225"
+    }
+  ],
+  "model_license": {
+    "name": "LICENSE",
+    "size": 11358,
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  }
+}

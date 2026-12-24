@@ -8,6 +8,7 @@ import ipaddress
 import json
 import mimetypes
 import os
+import secrets
 from pathlib import Path
 import tempfile
 from typing import Annotated, Literal
@@ -26,6 +27,7 @@ from .db import (
     ingest, json_write, row_dict, rows_dict, seed_demo, set_settings, utc_now,
 )
 from .monitor import Monitor, analyze_item, evaluate_watchlist, opportunity_rows
+from . import ocr_import
 from .providers import ImportValidationError, MONEY_MAX, normalize_records, parse_csv
 
 VERSION = "0.1.0"
@@ -63,6 +65,35 @@ class ImportInput(Input):
         return self
 
 
+class CapturePreviewInput(Input):
+    server: Annotated[str, Field(min_length=1, max_length=64)]
+    text: Annotated[str, Field(min_length=1, max_length=ocr_import.MAX_TEXT)] | None = None
+    image_base64: Annotated[str, Field(min_length=1, max_length=(ocr_import.MAX_IMAGE_BYTES+2)//3*4)] | None = None
+
+    @model_validator(mode="after")
+    def exactly_one(self):
+        if (self.text is None)==(self.image_base64 is None):
+            raise ValueError("Выберите только снимок или текст")
+        return self
+
+
+class CaptureRow(Input):
+    name: SafeName
+    item_id: Annotated[str, Field(min_length=1,max_length=128)] | None = None
+    price: NonzeroMoney
+    quantity: Count = 1
+
+
+class CaptureCommitInput(Input):
+    server: Annotated[str, Field(min_length=1,max_length=64)]
+    capture_hash: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    preview_proof: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    mode: Literal["text","screenshot"]
+    observed_at: Annotated[str, Field(min_length=20,max_length=40)]
+    confirmed: Annotated[bool, Field(strict=True)]
+    rows: Annotated[list[CaptureRow], Field(min_length=1,max_length=ocr_import.MAX_ROWS)]
+
+
 class SettingsInput(Input):
     server: SafeName | None = None
     monitor_enabled: bool | None = None
@@ -75,6 +106,7 @@ class SettingsInput(Input):
     glass_opacity: Annotated[int, Field(strict=True, ge=30, le=90)] | None = None
     glass_blur: Annotated[int, Field(strict=True, ge=0, le=100)] | None = None
     glass_glow: Annotated[bool, Field(strict=True)] | None = None
+    visual_fx: Annotated[bool, Field(strict=True)] | None = None
     onboarding_completed: Annotated[bool, Field(strict=True)] | None = None
     ui_preferences_migrated: Annotated[bool, Field(strict=True)] | None = None
     windows_notifications: bool | None = None
@@ -190,6 +222,14 @@ class LocalAccess:
         api = req.url.path.startswith("/api/") or req.url.path == "/api"
         health = req.url.path == "/healthz"
         embedded = self.config.embedded_parent_origin is not None
+        if req.url.path.startswith("/api/ocr/"):
+            # User-selected screenshots never belong on a remote/VPS endpoint.
+            # Check both socket peer and actual Host before parsing the body.
+            host_name=_request_host(host)
+            if not local or (host_name!="localhost" and not _loopback(host_name)) or self.config.demo:
+                await JSONResponse({"detail":"Разбор снимков доступен только в локальном рабочем режиме"},
+                                   status_code=403)(scope,receive,send)
+                return
         if embedded:
             # Embedded mode is loopback-only even if a valid bearer token is
             # supplied; no external binding or alternate Host is permitted.
@@ -592,7 +632,7 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
         if changes.get("ui_preferences_migrated") is False:
             raise DataError("Миграцию настроек интерфейса нельзя отменить")
         if set(changes) & {"theme", "interface_mode", "optical", "onboarding_completed",
-                           "glass_opacity", "glass_blur", "glass_glow"}:
+                           "glass_opacity", "glass_blur", "glass_glow", "visual_fx"}:
             changes["ui_preferences_migrated"] = True
         with database.session(write=True) as conn:
             snapshot = set_settings(conn, changes)
@@ -601,6 +641,45 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
         if set(changes) & {"monitor_enabled", "poll_seconds", "server"}:
             monitor.changed()
         return snapshot
+
+    # Bind review to a preview from this running core without retaining
+    # screenshots or raw text. Edited rows remain explicit manual assertions.
+    capture_preview_key=secrets.token_bytes(32)
+
+    def capture_proof(server,mode,digest):
+        payload=json_write([server.casefold(),mode,digest]).encode()
+        return hmac.new(capture_preview_key,payload,"sha256").hexdigest()
+
+    @app.get("/api/ocr/capabilities")
+    def capture_capabilities():
+        return ocr_import.capability()
+
+    @app.post("/api/ocr/preview")
+    def preview_capture(body: CapturePreviewInput):
+        result=ocr_import.preview(text=body.text,image_base64=body.image_base64)
+        with database.session() as conn:
+            selected=resolve_server(conn,body.server)
+            result["server"]=selected
+            result["preview_proof"]=capture_proof(selected,result["mode"],result["capture_hash"])
+            result["candidates"]=ocr_import.match_catalog(conn,selected,result["candidates"])
+            result["duplicate_capture"]=bool(conn.execute(
+                "SELECT 1 FROM manual_capture_imports WHERE server=? AND capture_hash=?",
+                (selected,result["capture_hash"])).fetchone())
+        return result
+
+    @app.post("/api/ocr/commit")
+    def commit_capture(body: CaptureCommitInput):
+        if body.confirmed is not True:
+            raise DataError("Проверьте строки и явно подтвердите импорт снимка.")
+        with database.session(write=True) as conn:
+            selected=resolve_server(conn,body.server)
+            if not hmac.compare_digest(body.preview_proof,capture_proof(selected,body.mode,body.capture_hash)):
+                raise DataError("Разбор снимка не подтверждён или ядро перезапустилось. Выполните разбор заново.")
+            result=ocr_import.commit(conn,server=selected,
+                capture_hash=body.capture_hash,mode=body.mode,observed_at=body.observed_at,
+                rows=[row.model_dump() for row in body.rows])
+            result["new_events"]=evaluate_watchlist(conn) if result["accepted"] else 0
+        return result
 
     @app.post("/api/import")
     def import_data(body: ImportInput):

@@ -4,9 +4,10 @@
   import HeroArt from './HeroArt.svelte'
   import Optics from './Optics.svelte'
   import GlassSurfaces from './GlassSurfaces.svelte'
+  import CaptureImport from './CaptureImport.svelte'
   import Empty from './Empty.svelte'
   import Chart from './Chart.svelte'
-  import { request, setToken, download, query } from './api.js'
+  import { request, setToken, download, query, subscribeHostFx } from './api.js'
   import { label, money, number, numeric, percent, safeImage, time } from './format.js'
 
   const LOGO = './assets/vexora.svg'
@@ -31,7 +32,8 @@
   }
   const readLocal = (key, fallback) => { try { return localStorage.getItem(key) ?? fallback } catch { return fallback } }
   const embedded = window.parent !== window
-  const appearanceDefaults = {interface_mode:'simple',theme:'ice',optical:'standard',onboarding_completed:false,glass_opacity:55,glass_blur:65,glass_glow:true}
+  const localCapture = ['localhost','127.0.0.1','[::1]','::1'].includes(location.hostname)
+  const appearanceDefaults = {interface_mode:'simple',theme:'ice',optical:'standard',onboarding_completed:false,glass_opacity:55,glass_blur:65,glass_glow:true,visual_fx:true}
   const appearanceOptions = {interface_mode:['simple','advanced'],theme:['ice','lagoon','graphite','violet'],optical:['standard','minimal']}
   const legacyKeys = {interface_mode:'vexora.mode',theme:'vexora.theme',optical:'vexora.optical',onboarding_completed:'vexora.onboarding'}
   let preferencesLoaded = $state(false)
@@ -39,7 +41,7 @@
   let hydrationPromise = null
   let preferenceQueue = Promise.resolve()
   function validAppearance(key, value) {
-    if (key === 'onboarding_completed' || key === 'glass_glow') return typeof value === 'boolean'
+    if (key === 'onboarding_completed' || key === 'glass_glow' || key === 'visual_fx') return typeof value === 'boolean'
     if (key === 'glass_opacity') return Number.isInteger(value) && value >= 30 && value <= 90
     if (key === 'glass_blur') return Number.isInteger(value) && value >= 0 && value <= 100
     return appearanceOptions[key]?.includes(value)
@@ -50,7 +52,7 @@
   function applyAppearance(value) {
     const next = normalizeAppearance(value)
     mode=next.interface_mode; theme=next.theme; optical=next.optical; onboardingCompleted=next.onboarding_completed
-    glassOpacity=next.glass_opacity; glassBlur=next.glass_blur; glassGlow=next.glass_glow
+    glassOpacity=next.glass_opacity; glassBlur=next.glass_blur; glassGlow=next.glass_glow; visualFX=next.visual_fx
   }
   async function hydrateAppearance(saved) {
     if (!hydrationPromise) hydrationPromise = (async () => {
@@ -93,6 +95,9 @@
   let glassOpacity = $state(appearanceDefaults.glass_opacity)
   let glassBlur = $state(appearanceDefaults.glass_blur)
   let glassGlow = $state(appearanceDefaults.glass_glow)
+  let visualFX = $state(appearanceDefaults.visual_fx)
+  let hostVisualFX = $state(null)
+  const effectiveFX = $derived(visualFX && hostVisualFX!==false)
   let server = $state('Phoenix')
   let status = $state(null)
   let connection = $state('loading')
@@ -192,6 +197,7 @@
     if (key === 'glass_opacity') glassOpacity=value
     else if (key === 'glass_blur') glassBlur=value
     else if (key === 'glass_glow') glassGlow=value
+    else if (key === 'visual_fx') visualFX=value
     await rememberAppearance({[key]:value})
   }
   async function resetGlass() {
@@ -286,7 +292,7 @@
     const result = await request(onServer('/analytics/' + encodeURIComponent(itemId)))
     if (epoch === routeEpoch && analyticsItem === itemId) {
       analytics = result
-      chartKind = result.sales?.length || !result.aggregates?.length ? 'sales' : 'aggregates'
+      chartKind = result.sales?.length ? 'sales' : result.aggregates?.length ? 'aggregates' : result.listings?.length ? 'listings' : 'sales'
     }
   }
   async function loadComparison() {
@@ -369,7 +375,7 @@
   }
   async function finishOnboarding(skip = false) {
     await act(async () => {
-      const choices = {onboarding_completed:true,interface_mode:mode,theme,optical,glass_opacity:glassOpacity,glass_blur:glassBlur,glass_glow:glassGlow}
+      const choices = {onboarding_completed:true,interface_mode:mode,theme,optical,glass_opacity:glassOpacity,glass_blur:glassBlur,glass_glow:glassGlow,visual_fx:visualFX}
       if (!skip) {
         const selected=onboardingServer.trim()
         if (!selected) throw new Error('Укажите сервер.')
@@ -486,7 +492,7 @@
       const body = {
         server:String(settingsDraft.server).trim(), monitor_enabled:!!settingsDraft.monitor_enabled,
         poll_seconds:Number(settingsDraft.poll_seconds), fee_bps:numberOrNull(settingsDraft.fee_bps),
-        theme, optical, interface_mode:mode, glass_opacity:glassOpacity, glass_blur:glassBlur, glass_glow:glassGlow,
+        theme, optical, interface_mode:mode, glass_opacity:glassOpacity, glass_blur:glassBlur, glass_glow:glassGlow, visual_fx:visualFX,
       }
       await persistPreferences(body); showToast('Настройки сохранены'); await loadView()
     })
@@ -546,12 +552,13 @@
     }
   }
   function activeRows(result) {
-    const list = chartKind === 'aggregates' ? result?.aggregates : result?.sales
-    const now = demo ? Math.max(Date.now(), ...(list ?? []).map((x) => Date.parse(x.sold_at ?? x.date ?? x.day ?? x.period_start)).filter(Number.isFinite)) : Date.now()
+    const list = chartKind === 'listings' ? result?.listings : chartKind === 'aggregates' ? result?.aggregates : result?.sales
+    const now = demo ? Math.max(Date.now(), ...(list ?? []).map((x) => Date.parse(x.sold_at ?? x.observed_at ?? x.date ?? x.day ?? x.period_start)).filter(Number.isFinite)) : Date.now()
     const days = {'24h':1,'7d':7,'14d':14,'30d':30,'90d':90}[period] ?? 30
-    return (list ?? []).filter((x)=>{ const t=Date.parse(x.sold_at ?? x.date ?? x.day ?? x.period_start); return Number.isFinite(t) && t >= now-days*86400000 && t <= now+300000 })
+    return (list ?? []).filter((x)=>{ const t=Date.parse(x.sold_at ?? x.observed_at ?? x.date ?? x.day ?? x.period_start); return Number.isFinite(t) && t >= now-days*86400000 && t <= now+300000 })
   }
   const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)')
+  const forcedColors=matchMedia('(forced-colors: active)')
   let glowFrame=0, lastGlow=null, glowTarget=null, glowX=0, glowY=0
   function clearGloss() {
     if (glowFrame) cancelAnimationFrame(glowFrame)
@@ -562,7 +569,7 @@
     }
   }
   function changeGloss(event) {
-    if (optical === 'minimal' || !glassGlow || event.pointerType === 'touch' || reducedMotion.matches) {
+    if (optical === 'minimal' || !effectiveFX || !glassGlow || document.hidden || event.pointerType === 'touch' || reducedMotion.matches || forcedColors.matches) {
       clearGloss(); return
     }
     glowTarget=event.target instanceof Element ? event.target.closest('.hero,.panel,.signal-bar,.bottom-dock') : null
@@ -581,30 +588,57 @@
       lastGlow.style.setProperty('--cursor-y',Math.max(0,Math.min(100,100*(glowY-r.top)/r.height)).toFixed(1)+'%')
     })
   }
+  let fxPulse=$state(null), pulseTimer=0, pulseSerial=0
+  function clearPulse(){clearTimeout(pulseTimer);pulseTimer=0;fxPulse=null}
+  function clearDecorations(){clearGloss();clearPulse()}
+  function playRipple(event){
+    if(!effectiveFX||document.hidden||reducedMotion.matches||forcedColors.matches||event.detail===0)return
+    const control=event.target instanceof Element?event.target.closest('button.button,button.nav-item,.bottom-dock button,.segmented button,button.icon-button'):null
+    if(!control||control.disabled||control.closest('dialog[open]'))return
+    clearPulse()
+    fxPulse={x:event.clientX,y:event.clientY,id:++pulseSerial}
+    pulseTimer=setTimeout(clearPulse,590)
+  }
+  // A single one-shot light ring; no background animation/loop. The cursor
+  // effect is also cleared as soon as the master switch or OS preference changes.
+  $effect(()=>{if(!effectiveFX)clearDecorations();else if(!glassGlow||optical==='minimal')clearGloss()})
+  function onVisibility(){if(document.hidden)clearDecorations()}
+  function onMotion(){if(reducedMotion.matches||forcedColors.matches)clearDecorations()}
   onMount(() => {
     const shell=document.querySelector('.app-shell')
+    const unsubscribeHost=subscribeHostFx(value=>{hostVisualFX=value})
     shell?.addEventListener('pointermove',changeGloss,{passive:true})
     shell?.addEventListener('pointerleave',clearGloss)
+    shell?.addEventListener('click',playRipple,{passive:true})
+    document.addEventListener('visibilitychange',onVisibility)
+    reducedMotion.addEventListener('change',onMotion)
+    forcedColors.addEventListener('change',onMotion)
     window.addEventListener('hashchange',switchRoute)
     window.addEventListener('pywebviewready',nativeRefresh)
     void nativeRefresh()
     void loadView()
     pollHandle = setInterval(pollStatus, 20000)
     return () => {
+      unsubscribeHost()
       shell?.removeEventListener('pointermove',changeGloss)
       shell?.removeEventListener('pointerleave',clearGloss)
+      shell?.removeEventListener('click',playRipple)
+      document.removeEventListener('visibilitychange',onVisibility)
+      reducedMotion.removeEventListener('change',onMotion)
+      forcedColors.removeEventListener('change',onMotion)
       window.removeEventListener('hashchange',switchRoute)
       window.removeEventListener('pywebviewready',nativeRefresh)
-      clearInterval(pollHandle); clearTimeout(toastTimer); clearGloss()
+      clearInterval(pollHandle); clearTimeout(toastTimer); clearDecorations()
     }
   })
 </script>
 
 <Optics/>
-<div class="app-shell" class:simple={isSimple} data-theme={theme} data-optical={optical} data-glow={glassGlow ? 'on' : 'off'}
+<div class="app-shell" class:simple={isSimple} data-theme={theme} data-optical={optical} data-glow={glassGlow ? 'on' : 'off'} data-fx={effectiveFX?'on':'off'} data-local-fx={visualFX?'on':'off'}
      data-glass-opacity={glassOpacity} data-glass-blur={glassBlur} style:--glass-alpha={glassOpacity/100}
      style:--liquid-blur={glassBlur*.18+'px'}>
   <GlassSurfaces {optical} {theme} opacity={glassOpacity} blur={glassBlur}/>
+  {#if fxPulse && effectiveFX}{#key fxPulse.id}<span class="fx-ripple" aria-hidden="true" style:left={fxPulse.x+'px'} style:top={fxPulse.y+'px'}></span>{/key}{/if}
   <a class="skip-link" href="#main" onclick={(e)=>{e.preventDefault();document.getElementById("main")?.focus()}}>Перейти к содержимому</a>
   <header class="topbar">
     <button class="brand" onclick={() => goto('overview')} aria-label="VEXORA — главная">
@@ -706,7 +740,7 @@
           })[route]}</p>
         </div>
         <div class="page-title-actions">
-          {#if route === 'catalog'}<button class="button secondary" onclick={() => openDialog('import')}><Icon name="upload" size={17}/> Импорт</button>{/if}
+          {#if route === 'catalog'}{#if localCapture&&!demo}<button class="button secondary" onclick={() => openDialog('capture')}><Icon name="upload" size={17}/> Снимок рынка</button>{/if}<button class="button secondary" onclick={() => openDialog('import')}><Icon name="upload" size={17}/> Импорт</button>{/if}
           {#if route === 'paper'}<button class="button primary" onclick={() => openDialog('newPortfolio')}><Icon name="plus" size={17}/> Портфель</button>{/if}
           {#if route === 'strategies'}<button class="button primary" onclick={() => openDialog('strategy')}><Icon name="plus" size={17}/> Стратегия</button>{/if}
           {#if route === 'watchlist'}<button class="button primary" onclick={() => goto('catalog')}><Icon name="plus" size={17}/> Добавить товар</button>{/if}
@@ -770,12 +804,23 @@
             <div class="analytics-summary">
               <div><span>Медиана сделок</span><b>{money(activeStats.median)}</b></div><div><span>Средняя цена</span><b>{money(activeStats.mean)}</b></div><div><span>Продаж</span><b>{number(activeStats.sales_count)}</b></div><div><span>Объём торгов</span><b>{money(activeStats.volume)}</b></div><div><span>Достоверность</span><b>{percent(analytics.stats?.confidence)}</b></div>
             </div>
-            <div class="chart-head"><h2>История цен</h2><div class="segmented"><button class:chosen={chartKind==='sales'} aria-pressed={chartKind==='sales'} onclick={() => chartKind='sales'}>Сделки</button><button class:chosen={chartKind==='aggregates'} aria-pressed={chartKind==='aggregates'} onclick={() => chartKind='aggregates'}>Агрегаты</button></div></div>
-            <Chart rows={activeRows(analytics)} comparison={compareMode ? activeRows(comparison) : []} name={analytics.item?.name} otherName={comparison ? [comparison.item?.name,comparison.item?.server].filter(Boolean).join(' · ') : ''} grouped={chartKind==='aggregates'}/>
+            <div class="chart-head"><h2>История цен</h2><div class="segmented"><button class:chosen={chartKind==='sales'} aria-pressed={chartKind==='sales'} onclick={() => chartKind='sales'}>Сделки</button><button class:chosen={chartKind==='aggregates'} aria-pressed={chartKind==='aggregates'} onclick={() => chartKind='aggregates'}>Агрегаты</button><button class:chosen={chartKind==='listings'} aria-pressed={chartKind==='listings'} onclick={() => chartKind='listings'}>Наблюдения</button></div></div>
+            <Chart rows={activeRows(analytics)} comparison={compareMode ? activeRows(comparison) : []} name={analytics.item?.name} otherName={comparison ? [comparison.item?.name,comparison.item?.server].filter(Boolean).join(' · ') : ''} grouped={chartKind==='aggregates'} observed={chartKind==='listings'}/>
             {#if chartKind === 'aggregates'}<div class="line-note"><Icon name="info" size={16}/> Дневные агрегаты показаны отдельно и не подменяют медиану отдельных сделок.</div>{/if}
+            {#if chartKind==='listings'}
+              <div class="line-note"><Icon name="shield" size={16}/> История виденных цен — не подтверждённые продажи и не доказательство доступности объявления. Точки не соединяются в ряд цен одной сделки.</div>
+              <div class="analytics-details">
+                <div><span>Наблюдений за период</span><b>{number(activeRows(analytics).length)}</b></div>
+                <div><span>Минимум наблюдений</span><b>{activeRows(analytics).length ? money(Math.min(...activeRows(analytics).map(r=>r.price))) : '—'}</b></div>
+                <div><span>Максимум наблюдений</span><b>{activeRows(analytics).length ? money(Math.max(...activeRows(analytics).map(r=>r.price))) : '—'}</b></div>
+              </div>
+              {#if activeRows(analytics).length}<div class="table-wrap"><table><thead><tr><th>Время наблюдения</th><th>Цена за единицу</th><th>Количество</th><th>Источник</th></tr></thead><tbody>{#each activeRows(analytics) as row}<tr><td>{time(row.observed_at)}</td><td>{money(row.price)}</td><td>{number(row.quantity)}</td><td>{row.source==='manual:screenshot-ocr'?'Ручной снимок · OCR':row.source==='manual:ocr-text'?'Ручной текст':row.source}</td></tr>{/each}</tbody></table></div>{/if}
+              <div class="line-note">Показано до 100 последних наблюдений. История продаж рассчитывается отдельно.</div>
+            {:else}
             <div class="analytics-details">
               <div><span>Диапазон</span><b>{money(activeStats.min)} / {money(activeStats.max)}</b></div><div><span>Продаж в день</span><b>{number(activeStats.rate_per_day)}</b></div><div><span>Консервативная оценка</span><b>{money(analytics.stats?.conservative_price)}</b></div><div><span>Последняя продажа</span><b>{time(analytics.stats?.most_recent_sale_at)}</b></div>
             </div>
+            {/if}
           {:else}
             <Empty icon="analytics" title="Выберите товар" description="Графики строятся только по доступным данным. Импортируйте историю, если её ещё нет." action="Импортировать продажи" onclick={() => {importKind='sales'; void openDialog('import')}}/>
           {/if}
@@ -850,11 +895,12 @@
             <div class="settings-fields">
               <span class="field-label">Тема</span><div class="theme-choices" aria-label="Темы">{#each [['ice','Лёд'],['lagoon','Лагуна'],['graphite','Графит'],['violet','Фиолетовый']] as [value,name]}<button class:chosen={theme===value} aria-pressed={theme===value} onclick={() => changePalette(value)}><span class={'swatch '+value}></span>{name}</button>{/each}</div>
               <label class="field">Материал<select value={optical} onchange={(e)=>changeOptical(e.currentTarget.value)}><option value="standard">Liquid Glass</option><option value="minimal">Матовый · минимум эффектов</option></select></label>
+              <div class="fx-controls"><label class="checkbox fx-master"><input type="checkbox" checked={visualFX} onchange={(e)=>saveGlass('visual_fx',e.currentTarget.checked)}/> Эффекты интерфейса</label><small>Мягкие световые волны при нажатии и подсветка курсора. Выключение не меняет материал, прозрачность или размытие стекла.</small>{#if hostVisualFX===false}<small>Эффекты временно выключены общим переключателем NEXORA. Ваш локальный выбор сохранён.</small>{/if}</div>
               <div class="material-controls" class:inactive={optical==='minimal'}>
                 <label class="glass-slider"><span>Непрозрачность стекла <output>{glassOpacity}%</output></span><input aria-label="Непрозрачность стекла" type="range" min="30" max="90" step="5" style:--range-fill={(glassOpacity-30)/60*100+'%'} bind:value={glassOpacity} onchange={()=>saveGlass('glass_opacity',glassOpacity)} disabled={optical==='minimal'}/></label>
                 <label class="glass-slider"><span>Размытие стекла <output>{glassBlur}%</output></span><input aria-label="Размытие стекла" type="range" min="0" max="100" step="5" style:--range-fill={glassBlur+'%'} bind:value={glassBlur} onchange={()=>saveGlass('glass_blur',glassBlur)} disabled={optical==='minimal'}/></label>
-                <label class="checkbox glass-check"><input type="checkbox" checked={glassGlow} onchange={(e)=>saveGlass('glass_glow',e.currentTarget.checked)} disabled={optical==='minimal'}/> Мягкая подсветка при движении курсора</label>
-                <small>Меняется прозрачность панелей, не текста. Матовый режим отключает оптические слои и подсветку.</small>
+                <label class="checkbox glass-check"><input type="checkbox" checked={glassGlow} onchange={(e)=>saveGlass('glass_glow',e.currentTarget.checked)} disabled={optical==='minimal'||!effectiveFX}/> Мягкая подсветка при движении курсора</label>
+                <small>Меняется прозрачность панелей, не текста. Матовый режим отключает оптические слои и подсветку курсора. Волны регулируются переключателем эффектов.</small>
                 <button class="button tertiary reset-material" onclick={resetGlass}>Восстановить настройки стекла</button>
               </div>
               <span class="field-label">Навигация</span><div class="segmented left-aligned"><button class:chosen={isSimple} aria-pressed={isSimple} onclick={() => changeMode('simple')}>Простой</button><button class:chosen={!isSimple} aria-pressed={!isSimple} onclick={() => changeMode('advanced')}>Расширенный</button></div>
@@ -866,7 +912,7 @@
 
           <section class="panel content-panel settings-panel">
             <div class="panel-head"><div><div class="eyebrow">ХРАНИЛИЩЕ</div><h2>Данные</h2></div><span class="item-symbol"><Icon name="database"/></span></div>
-            <div class="settings-fields"><p class="muted">Каталог, отдельные сделки, дневные агрегаты и объявления импортируются раздельно.</p><button class="button secondary" onclick={() => openDialog('import')}><Icon name="upload" size={17}/> Импорт CSV или JSON</button><button class="button secondary" onclick={() => saveFile('export')}><Icon name="download" size={17}/> Экспорт в JSON</button><button class="button secondary" onclick={() => saveFile('backup')}><Icon name="shield" size={17}/> Резервная копия SQLite</button><small class="muted">Восстановление выполняется при остановленном ядре. См. инструкцию по резервному копированию.</small></div>
+            <div class="settings-fields"><p class="muted">Каталог, отдельные сделки, дневные агрегаты и объявления импортируются раздельно.</p><button class="button secondary" onclick={() => openDialog('import')}><Icon name="upload" size={17}/> Импорт CSV или JSON</button>{#if localCapture&&!demo}<button class="button secondary" onclick={() => openDialog('capture')}><Icon name="upload" size={17}/> Импорт снимка или текста</button>{/if}<button class="button secondary" onclick={() => saveFile('export')}><Icon name="download" size={17}/> Экспорт в JSON</button><button class="button secondary" onclick={() => saveFile('backup')}><Icon name="shield" size={17}/> Резервная копия SQLite</button><small class="muted">Восстановление выполняется при остановленном ядре. См. инструкцию по резервному копированию.</small></div>
           </section>
           <section class="panel content-panel settings-panel">
             <div class="panel-head"><div><div class="eyebrow">СОСТОЯНИЕ</div><h2>Диагностика</h2></div><span class="item-symbol"><Icon name="pulse"/></span></div>
@@ -907,10 +953,10 @@
 
   {#if toast}<div class="toast" role="status"><Icon name="info" size={18}/><span>{toast}</span><button class="icon-button" aria-label="Закрыть сообщение" onclick={() => toast=''}><Icon name="close" size={16}/></button></div>{/if}
 
-  <dialog bind:this={dialog} class="modal glass" oncancel={(e) => { if (modal === 'onboard') { e.preventDefault(); void finishOnboarding(true) } }} onclose={() => { if (modal) closeDialog() }} aria-labelledby="dialog-title">
+  <dialog bind:this={dialog} class="modal glass" class:capture-modal={modal==='capture'} oncancel={(e) => { if (modal === 'onboard') { e.preventDefault(); void finishOnboarding(true) } }} onclose={() => { if (modal) closeDialog() }} aria-labelledby="dialog-title">
     {#if modal}
       <div class="modal-head"><div><span class="eyebrow">{modal==='onboard' ? 'ПЕРВЫЙ ЗАПУСК' : 'VEXORA / ' + server.toUpperCase()}</span><h2 id="dialog-title">{({
-        onboard:'Добро пожаловать', auth:'Доступ к ядру', watch:'Настроить товар', opportunity:'Рыночная возможность', newPortfolio:'Новый портфель', buy:'Виртуальная покупка', sell:'Виртуальная продажа', reset:'Сброс портфеля', strategy:'Условия стратегии', deleteStrategy:'Удалить стратегию', import:'Импорт данных',
+        onboard:'Добро пожаловать', auth:'Доступ к ядру', watch:'Настроить товар', opportunity:'Рыночная возможность', newPortfolio:'Новый портфель', buy:'Виртуальная покупка', sell:'Виртуальная продажа', reset:'Сброс портфеля', strategy:'Условия стратегии', deleteStrategy:'Удалить стратегию', import:'Импорт данных', capture:'Снимок рынка',
       })[modal]}</h2></div><button class="icon-button" aria-label="Закрыть окно" onclick={() => modal === 'onboard' ? void finishOnboarding(true) : closeDialog()}><Icon name="close"/></button></div>
       {#if modal === 'onboard'}
         <div class="onboard-brand"><img src={LOGO} alt="" width="56" height="56"/><div><b>VEXORA</b><p>Data. Value. Insight.</p></div></div>
@@ -991,7 +1037,10 @@
         </form>
       {:else if modal === 'deleteStrategy'}
         <div class="modal-form"><p class="modal-copy">Удалить «{modalItem?.name}»? Это действие не удаляет данные о товарах.</p><button class="button secondary danger" onclick={deleteStrategy} disabled={busy}>Удалить стратегию</button></div>
+      {:else if modal === 'capture'}
+        <CaptureImport {server} onSaved={async (outcome)=>{if(outcome.accepted)await loadView()}}/>
       {:else if modal === 'import'}
+        {#if localCapture&&!demo}<button class="button secondary" onclick={()=>openDialog('capture')}><Icon name="upload" size={17}/> Вместо CSV: проверка снимка или текста</button>{/if}
         <form class="modal-form" onsubmit={(e)=>{e.preventDefault();void importRows()}}>
           <p class="modal-copy">Используйте данные из разрешённых источников. Загруженные объявления не превращаются в подтверждённые продажи.</p>
           <label class="field">Тип данных<select bind:value={importKind}><option value="catalog">Каталог</option><option value="sales">Подтверждённые продажи</option><option value="listings">Наблюдения объявлений</option><option value="aggregates">Дневные агрегаты</option></select></label>

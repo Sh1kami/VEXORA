@@ -15,7 +15,7 @@
   --glass-tint:linear-gradient(144deg,rgb(var(--glass-material) / var(--glass-alpha)),rgb(var(--glass-deep) / calc(var(--glass-alpha) * .78)));
   --glass-deep-art:rgb(var(--glass-deep));
   --glass-hero-art:color-mix(in srgb,var(--accent-deep) 33%,rgb(var(--glass-material)));
-  --glass-edge:inset 0 1px 0 rgb(240 250 255 / .14),inset 1px 0 0 rgb(235 249 255 / .035);
+  --glass-edge:inset 0 1px 0 rgb(240 250 255 / .08),inset 1px 0 0 rgb(235 249 255 / .025);
   --glass-hover:radial-gradient(ellipse 80% 95% at var(--cursor-x,25%) var(--cursor-y,0%),rgba(var(--accent-rgb),.105),transparent 67%);
   min-height:100dvh;
   background:
@@ -98,8 +98,8 @@
   content:"";position:absolute;inset:0;border-radius:inherit;z-index:-1;
   background:var(--glass-hover);pointer-events:none
 }
-.app-shell[data-glow=off]{--glass-hover:radial-gradient(ellipse 80% 95% at 31% 0%,rgba(var(--accent-rgb),.055),transparent 67%)}
-.app-shell[data-glow=off] .hero::before {background:linear-gradient(133deg,#ddf6ff0a,transparent 60%)}
+.app-shell:is([data-glow=off],[data-fx=off]){--glass-hover:radial-gradient(ellipse 80% 95% at 31% 0%,rgba(var(--accent-rgb),.055),transparent 67%)}
+.app-shell:is([data-glow=off],[data-fx=off]) .hero::before {background:linear-gradient(133deg,#ddf6ff0a,transparent 60%)}
 .app-shell[data-optical=minimal] :is(.glass,.panel,.signal-bar,.topbar,.sidebar,.bottom-dock,.modal,.toast) {
   background:var(--surface)!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
   box-shadow:inset 0 1px 0 #ffffff08;border-color:var(--line);
@@ -177,3 +177,43 @@
 @supports not (backdrop-filter:blur(1px)){
   .app-shell :is(.glass,.panel,.signal-bar,.topbar,.sidebar,.bottom-dock,.modal,.toast):not(.lg-host){background:var(--surface)}
 }
+
+/* Manual snapshot review: a separate local-only workflow, not a live feed. */
+.app-shell .capture-modal{width:min(780px,calc(100vw - 28px))}
+.capture-import,.capture-review{display:grid;gap:12px}
+.capture-import>.button,.capture-review>.button{justify-self:start}
+.capture-import .capture-hint{font-size:12px;line-height:1.5}
+.capture-import .capture-image{max-width:100%;max-height:180px;object-fit:contain;border-radius:12px;border:1px solid var(--line);justify-self:start}
+.capture-import .capture-review{border:1px solid var(--line);border-radius:16px;padding:13px;background:rgb(var(--glass-deep) / .18)}
+.capture-review .panel-head{padding:0 0 4px}
+.capture-review .capture-row{display:grid;gap:8px;padding:13px;border:1px solid var(--line-strong);border-radius:13px;background:rgb(var(--glass-deep) / .35)}
+.capture-review .capture-evidence{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--subtle);font-size:11px}
+.capture-review .capture-details{font-size:12px;color:var(--muted)}
+.capture-review .capture-details pre{max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:11px ui-monospace,monospace;color:var(--muted)}
+
+/* A single local, interaction-driven ripple; no perpetual lighting loops.
+   The master FX control does not disable the genuine optical glass layer. */
+.app-shell .fx-ripple{
+  position:fixed;z-index:9;width:86px;height:86px;border-radius:50%;
+  pointer-events:none;transform:translate(-50%,-50%) scale(.12);
+  border:1px solid rgba(var(--accent-rgb),.28);
+  background:radial-gradient(circle,transparent 38%,rgba(var(--accent-rgb),.105) 65%,transparent 76%);
+  box-shadow:0 0 14px rgba(var(--accent-rgb),.07);
+  animation:fx-ripple .55s cubic-bezier(.2,.65,.27,1) both;
+}
+.app-shell .fx-ripple::after{
+  content:"";position:absolute;inset:12px;border-radius:inherit;
+  border:1px solid rgba(var(--accent-rgb),.13);
+}
+@keyframes fx-ripple {
+  0% {opacity:.80;transform:translate(-50%,-50%) scale(.12)}
+  70%{opacity:.28}
+  100%{opacity:0;transform:translate(-50%,-50%) scale(1.50)}
+}
+.fx-controls{width:100%;padding:13px 14px;border:1px solid var(--line);border-radius:14px;display:grid;gap:7px;background:rgb(var(--glass-deep)/.20)}
+.fx-master{font-weight:700;color:var(--text)}
+.fx-controls small{color:var(--muted);line-height:1.45}
+.app-shell[data-fx=off] :is(.page,.fx-ripple){animation:none!important}
+.app-shell[data-fx=off] :is(.button,.nav-item,.icon-button,.segmented button,.bottom-dock button){transition:none!important}
+.app-shell[data-fx=off] .fx-ripple{display:none!important}
+@media(prefers-reduced-motion:reduce),(forced-colors:active){.app-shell .fx-ripple{display:none!important}}

@@ -104,7 +104,7 @@ function Invoke-BundleEmbeddedSmokeTest {
     $handler.UseProxy = $false
     $handler.AllowAutoRedirect = $false
     $http = [Net.Http.HttpClient]::new($handler)
-    $http.Timeout = [TimeSpan]::FromSeconds(8)
+    $http.Timeout = [TimeSpan]::FromSeconds(45)
     $statusUri = [Uri]::new($base, 'api/status')
     $unauthorized = $http.GetAsync($statusUri).GetAwaiter().GetResult()
     try {
@@ -143,6 +143,60 @@ function Invoke-BundleEmbeddedSmokeTest {
       }
     } finally { $asset.Dispose() }
 
+    # Require genuine bundled recognition from the exact release EXE, even
+    # on a runner with no independently installed OCR engine or language packs.
+    function Invoke-OcrApi([string]$Path,$Body=$null,[int]$Expected=200) {
+      $method=if ($null -eq $Body) {[Net.Http.HttpMethod]::Get} else {[Net.Http.HttpMethod]::Post}
+      $req=[Net.Http.HttpRequestMessage]::new($method,[Uri]::new($base,$Path))
+      try {
+        $req.Headers.Authorization=[Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer',$token)
+        if ($null -ne $Body) {
+          $req.Content=[Net.Http.StringContent]::new(($Body | ConvertTo-Json -Depth 10 -Compress),[Text.Encoding]::UTF8,'application/json')
+        }
+        $res=$http.SendAsync($req).GetAwaiter().GetResult()
+        try {
+          if ([int]$res.StatusCode -ne $Expected) { throw 'Bundled OCR API smoke failed.' }
+          $raw=$res.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+          if ($raw.Contains($token)) { throw 'Bundled OCR response contained a bearer credential.' }
+          return ($raw | ConvertFrom-Json -AsHashtable)
+        } finally {$res.Dispose()}
+      } finally {$req.Dispose()}
+    }
+    $caps=Invoke-OcrApi 'api/ocr/capabilities'
+    if (-not $caps.image -or $caps.engine -cne 'bundled-tesseract' -or
+        -not ($caps.languages -contains 'rus') -or -not ($caps.languages -contains 'eng')) {
+      throw 'Packaged EXE lacks verified offline Russian/English OCR.'
+    }
+    $fixture=Join-Path $SessionRoot 'synthetic-ocr.png'
+    & python (Join-Path $PSScriptRoot 'Make-OcrFixture.py') $fixture
+    if ($LASTEXITCODE -ne 0) { throw 'Synthetic OCR image could not be created.' }
+    $capture=Invoke-OcrApi 'api/ocr/preview' @{server='Phoenix';image_base64=[Convert]::ToBase64String([IO.File]::ReadAllBytes($fixture))}
+    if ($capture.engine -cne 'bundled-tesseract' -or $capture.mode -cne 'screenshot' -or
+        $capture.candidates.Count -ne 2 -or
+        @($capture.candidates | Where-Object {$_.name -ceq 'Бронежилет' -and $_.price -eq 12000}).Count -ne 1 -or
+        @($capture.candidates | Where-Object {$_.name -ceq 'Кроссовки' -and $_.price -eq 250000}).Count -ne 1) {
+      throw 'Bundled OCR did not recognize the synthetic Russian fixture correctly.'
+    }
+    $before=Invoke-OcrApi 'api/status'
+    if ($before.counts.catalog -ne 0 -or $before.sources.live) { throw 'OCR preview unexpectedly persisted data.' }
+    $commit=@{server='Phoenix';mode=$capture.mode;capture_hash=$capture.capture_hash;preview_proof=$capture.preview_proof;
+      observed_at=[DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");confirmed=$false;
+      rows=@($capture.candidates | ForEach-Object {@{name=$_.name;price=$_.price;quantity=1}})}
+    $null=Invoke-OcrApi 'api/ocr/commit' $commit 422
+    $commit.confirmed=$true
+    $saved=Invoke-OcrApi 'api/ocr/commit' $commit
+    if ($saved.accepted -ne 2) { throw 'Reviewed OCR observations were not saved.' }
+    $repeated=Invoke-OcrApi 'api/ocr/commit' $commit
+    if (-not $repeated.duplicate_capture -or $repeated.accepted -ne 0) { throw 'Duplicate OCR capture was not rejected.' }
+    $items=Invoke-OcrApi 'api/catalog?server=Phoenix'
+    foreach ($item in @($items)) {
+      $evidence=Invoke-OcrApi ('api/analytics/'+[Uri]::EscapeDataString($item.item_id))
+      if ($evidence.sales.Count -ne 0 -or $null -ne $evidence.evidence.current_min_price -or
+          $evidence.listings.Count -ne 1 -or $evidence.listings[0].source -cne 'manual:screenshot-ocr' -or
+          $evidence.listings[0].active) { throw 'OCR data was not isolated as unverified manual observations.' }
+    }
+    Write-Host 'Exact portable EXE passed bundled offline Cyrillic OCR, review, duplicate and provenance smoke.'
+
     New-Item -ItemType File -Path $stop -Force | Out-Null
     if (-not $test.WaitForExit(20000)) { throw 'Embedded VEXORA did not stop gracefully.' }
     if ($test.ExitCode -ne 0) { throw "Embedded VEXORA exited with code $($test.ExitCode)." }
@@ -172,6 +226,8 @@ function Invoke-BundleEmbeddedSmokeTest {
 
 Push-Location $Root
 try {
+  & (Join-Path $PSScriptRoot 'Prepare-PortableOCR.ps1')
+  if ($LASTEXITCODE -ne 0) { throw 'Portable OCR preparation failed.' }
   if (-not $SkipUIBuild) {
     Push-Location (Join-Path $Root 'ui')
     try {
@@ -190,6 +246,8 @@ try {
     '--paths',$Root,'--icon',$Icon,
     '--collect-data','webview','--collect-submodules','uvicorn','--collect-submodules','vexora',
     '--hidden-import','pystray._win32','--collect-data','tzdata',
+    '--hidden-import','tesserocr','--additional-hooks-dir',(Join-Path $Root 'desktop/pyinstaller-hooks'),
+    '--add-data',"$(Join-Path $Root 'build/ocr-data/runtime');vexora-ocr-data",
     '--add-data',"$(Join-Path $Root 'ui\dist');ui/dist",
     '--add-data',"$(Join-Path $Root 'vexora\migrations');vexora/migrations",
     '--add-data',"$(Join-Path $Root 'desktop\assets');desktop/assets"

@@ -503,7 +503,17 @@ def main() -> int:
     parser.add_argument("--embedded-core", action="store_true", help="Фоновое ядро под управлением NEXORA")
     parser.add_argument("--ready-file", type=Path, help="Новый JSON-файл готовности сеанса NEXORA")
     parser.add_argument("--stop-file", type=Path, help="Маркер остановки сеанса NEXORA")
+    parser.add_argument("--ocr-worker", choices=("probe","recognize"),help=argparse.SUPPRESS)
+    parser.add_argument("--ocr-session", type=Path,help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.ocr_worker:
+        if (not args.ocr_session or args.embedded_core or args.ready_file or args.stop_file or
+            args.demo or args.hidden or args.browser or args.smoke_test):
+            return 3
+        from vexora.ocr_worker import run_worker
+        return run_worker(args.ocr_worker,args.ocr_session)
+    if args.ocr_session:
+        return 3
     if args.embedded_core:
         if not args.ready_file or not args.stop_file or args.demo or args.hidden or args.browser or args.smoke_test:
             parser.error("Встроенный режим требует --ready-file и --stop-file без других режимов")

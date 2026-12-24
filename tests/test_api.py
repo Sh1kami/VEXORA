@@ -246,7 +246,7 @@ class APISmoke(unittest.TestCase):
         target = self.path.with_name(name)
         target.write_bytes(backup.content)
         with closing(sqlite3.connect(target)) as db, db:
-            db.execute("DELETE FROM settings WHERE key IN ('optical','onboarding_completed','ui_preferences_migrated','glass_opacity','glass_blur','glass_glow')")
+            db.execute("DELETE FROM settings WHERE key IN ('optical','onboarding_completed','ui_preferences_migrated','glass_opacity','glass_blur','glass_glow','visual_fx')")
         return target
 
     def test_legacy_ui_defaults_preserve_old_settings_and_data(self):
@@ -265,7 +265,7 @@ class APISmoke(unittest.TestCase):
         with client(cfg) as reopened:
             settings = reopened.get('/api/settings').json()
             self.assertEqual((settings['theme'],settings['interface_mode'],settings['optical']),('lagoon','advanced','standard'))
-            self.assertEqual((settings['glass_opacity'],settings['glass_blur'],settings['glass_glow']),(55,65,True))
+            self.assertEqual((settings['glass_opacity'],settings['glass_blur'],settings['glass_glow'],settings['visual_fx']),(55,65,True,True))
             self.assertTrue(settings['onboarding_completed'])
             self.assertFalse(settings['ui_preferences_migrated'])
             self.assertEqual(reopened.get('/api/catalog').json()[0]['item_id'],'r1')
@@ -282,10 +282,11 @@ class APISmoke(unittest.TestCase):
         for invalid in ({'optical':'other'},{'onboarding_completed':'true'},{'onboarding_completed':1},{'onboarding_completed':None},{'ui_preferences_migrated':False},
                         {'glass_opacity':29},{'glass_opacity':91},{'glass_opacity':'55'},{'glass_opacity':True},
                         {'glass_blur':-1},{'glass_blur':101},{'glass_blur':50.5},{'glass_blur':False},
-                        {'glass_glow':'false'},{'glass_glow':1},{'glass_glow':None}):
+                        {'glass_glow':'false'},{'glass_glow':1},{'glass_glow':None},
+                        {'visual_fx':'false'},{'visual_fx':1},{'visual_fx':None}):
             self.assertEqual(self.c.patch('/api/settings',json=invalid).status_code,422)
         prefs={'theme':'graphite','interface_mode':'advanced','optical':'minimal','onboarding_completed':True,
-               'glass_opacity':35,'glass_blur':100,'glass_glow':False}
+               'glass_opacity':35,'glass_blur':100,'glass_glow':False,'visual_fx':False}
         for port,token in ((8901,'a'*43),(8902,'b'*43)):
             cfg=Config(self.path, api_token=token, allowed_hosts=('127.0.0.1',),embedded_parent_origin='http://tauri.localhost',start_monitor=False)
             with TestClient(create_app(cfg),base_url=f'http://127.0.0.1:{port}',client=('127.0.0.1',12345)) as embedded:
@@ -303,15 +304,17 @@ class APISmoke(unittest.TestCase):
             self.assertFalse(settings['onboarding_completed'])
             self.assertFalse(settings['ui_preferences_migrated'])
             self.assertGreater(len(demo.get('/api/catalog').json()),0)
-            self.assertEqual(demo.patch('/api/settings',json={'optical':'minimal','onboarding_completed':True,'glass_opacity':90,'glass_blur':0,'glass_glow':False}).status_code,200)
+            self.assertEqual(demo.patch('/api/settings',json={'optical':'minimal','onboarding_completed':True,'glass_opacity':90,'glass_blur':0,'glass_glow':False,'visual_fx':False}).status_code,200)
         with client(cfg) as demo:
             self.assertTrue(demo.get('/api/settings').json()['onboarding_completed'])
             self.assertEqual(demo.get('/api/settings').json()['optical'],'minimal')
             self.assertEqual(demo.get('/api/settings').json()['glass_opacity'],90)
             self.assertEqual(demo.get('/api/settings').json()['glass_blur'],0)
             self.assertIs(demo.get('/api/settings').json()['glass_glow'],False)
+            self.assertIs(demo.get('/api/settings').json()['visual_fx'],False)
         self.assertFalse(self.c.get('/api/settings').json()['onboarding_completed'])
         self.assertEqual(self.c.get('/api/settings').json()['optical'],'standard')
         self.assertEqual(self.c.get('/api/settings').json()['glass_opacity'],55)
         self.assertEqual(self.c.get('/api/settings').json()['glass_blur'],65)
         self.assertIs(self.c.get('/api/settings').json()['glass_glow'],True)
+        self.assertIs(self.c.get('/api/settings').json()['visual_fx'],True)

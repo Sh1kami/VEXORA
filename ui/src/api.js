@@ -1,15 +1,41 @@
 let token = ''
+let authenticatedHostFx = null
+const hostFxObservers = new Set()
+let removeHostAppearance = null
+
+// The host may only suppress local decorative FX. This is volatile,
+// never read from query/storage and never sent to the settings API.
+export function subscribeHostFx(callback) {
+  hostFxObservers.add(callback)
+  callback(authenticatedHostFx)
+  return ()=>hostFxObservers.delete(callback)
+}
+function enableHostAppearance(parent,parentOrigin) {
+  removeHostAppearance?.()
+  authenticatedHostFx=null
+  const receive=event=>{
+    if(event.source!==parent||event.origin!==parentOrigin)return
+    const data=event.data
+    if(!data||typeof data!=='object'||Object.keys(data).length!==3||
+       data.type!=='vexora:host-appearance'||data.protocol!==1||
+       typeof data.visual_fx!=='boolean')return
+    authenticatedHostFx=data.visual_fx
+    for(const callback of hostFxObservers)callback(authenticatedHostFx)
+  }
+  window.addEventListener('message',receive)
+  removeHostAppearance=()=>window.removeEventListener('message',receive)
+}
 export class ApiError extends Error {
   constructor(message, status) { super(message); this.name = 'ApiError'; this.status = status }
 }
 export function setToken(value) { token = value.trim() }
-export async function request(path, method = 'GET', body) {
+export async function request(path, method = 'GET', body, timeoutMs = 16000) {
   const headers = { Accept: 'application/json' }
   if (token) headers.Authorization = 'Bearer ' + token
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const response = await fetch('/api' + path, {
     method, headers, body: body === undefined ? undefined : JSON.stringify(body),
-    cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(16000),
+    cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(timeoutMs),
   })
   if (!response.ok) {
     const issue = await response.json().catch(() => ({}))
@@ -81,6 +107,9 @@ export async function initializeEmbeddedAuth() {
         if (done) return
         if (status?.mode !== 'production') throw new Error('Invalid embedded status')
         cleanup()
+        // Register only after the authenticated status succeeds, and before
+        // notifying the parent so the first trusted appearance message lands.
+        enableHostAppearance(parent,parentOrigin)
         parent.postMessage({ type: 'vexora:authenticated', protocol: 1 }, parentOrigin)
         resolve(true)
       } catch {

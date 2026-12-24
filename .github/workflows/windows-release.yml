@@ -1,11 +1,11 @@
 name: VEXORA Windows build
 
-# Windows artifacts on every successful build; publish RC5 once, without changing earlier releases.
+# Windows artifacts on every successful build; publish RC6 once, without changing earlier releases.
 on:
   workflow_dispatch:
     inputs:
       publish_prerelease:
-        description: "Publish v0.1.0-rc.5 if its tag and release do not yet exist"
+        description: "Publish v0.1.0-rc.6 if its tag and release do not yet exist"
         type: boolean
         default: false
   push:
@@ -46,6 +46,8 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt -r desktop/requirements.txt "pyinstaller>=6,<7"
+      - name: Prepare pinned bundled OCR and licenses
+        run: .\scripts\Prepare-PortableOCR.ps1
       - name: Run Python tests
         run: python -m unittest discover -s tests -v
       - name: Verify embedded authorization handshake
@@ -63,6 +65,8 @@ jobs:
           python ui/tests/glass_preferences.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python ui/tests/embedded_preferences.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python ui/tests/capture_import.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Ensure Inno Setup 6
         run: |
@@ -94,21 +98,21 @@ jobs:
       contents: write
       actions: read
     concurrency:
-      group: vexora-publish-v0.1.0-rc.5
+      group: vexora-publish-v0.1.0-rc.6
       cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: VEXORA-Windows-x64
           path: release-files
-      - name: Verify and publish RC5 prerelease
+      - name: Verify and publish RC6 prerelease
         shell: bash
         working-directory: release-files
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag=v0.1.0-rc.5
+          tag=v0.1.0-rc.6
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$(tr -d '\r\n' < source-commit.txt)" == "$GITHUB_SHA" ]]
           test -s VEXORA-0.1.0-Setup.exe
@@ -137,23 +141,25 @@ jobs:
           [[ "$target" == "$GITHUB_SHA" ]]
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')" == "$GITHUB_SHA" ]]
           cat > "$RUNNER_TEMP/vexora-rc.md" <<'NOTES'
-          Пятый интеграционный выпуск VEXORA 0.1.0 для Windows x64. Новый Liquid Glass, гибкая прозрачность, размытие, подсветка курсора и единая визуальная система с NEXORA.
+          Шестой интеграционный выпуск VEXORA 0.1.0 для Windows x64. Спокойное настоящее стекло без резких бликов, регулируемая декоративная подсветка и локальный обзор вручную выбранных снимков рынка.
 
           - **VEXORA-0.1.0-Portable.exe** — отдельный самодостаточный файл; скачайте его в обычную папку и запустите, ничего распаковывать рядом не нужно. Во время запуска он извлекает встроенные компоненты во временную папку Windows.
           - Setup.exe — установщик; ZIP — альтернативная папочная версия, которую нужно распаковать целиком.
-          - Python и Node.js устанавливать не нужно. Для встроенного окна требуется Windows WebView2 Runtime; если он недоступен, предусмотрен системный браузер.
+          - Python, Node.js и отдельный Tesseract устанавливать не нужно: проверенный OCR с русским и английским уже в EXE. Для встроенного окна требуется Windows WebView2 Runtime; если он недоступен, предусмотрен системный браузер.
           - SHA256SUMS.txt — контрольные суммы, source-commit.txt — проверенный коммит.
-          - Сборка прошла автоматические тесты Python, реальные браузерные проверки стекла и сохранения настроек, проверку обоих упакованных EXE без GUI. Однофайловый EXE проверялся без соседних файлов, из отдельной пустой рабочей директории. Нативное окно не проверялось этим headless-тестом.
+          - Сборка прошла автоматические тесты Python, реальные браузерные проверки стекла и сохранения настроек, проверку обоих упакованных EXE без GUI и встроенного OCR на синтетическом русском изображении с ручным подтверждением. Однофайловый EXE проверялся без соседних файлов, из отдельной пустой рабочей директории. Нативное окно не проверялось этим headless-тестом.
           - Аналитическое ядро, ручные импорты, интерфейс, виртуальные портфели и Telegram (с настройкой собственного бота).
           - Разрешённый API актуальных объявлений ещё не подтверждён. Реальный live-мониторинг не подключён. Демо изолировано.
           - Добавлен защищённый интеграционный режим для NEXORA: loopback, одноразовый токен сессии и управляемое завершение. Он используется только при штатном запуске родительским приложением.
-          - Режим, тема, оптика, прозрачность, размытие, свечение и завершённый онбординг сохраняются в SQLite; старый рабочий профиль не перезаписывается.
-          - Реальные игровые покупки отсутствуют. Сборка не подписана цифровой подписью; это предварительная версия.
+          - Режим, тема, оптика, прозрачность, размытие, свечение, мастер декоративных эффектов и завершённый онбординг сохраняются в SQLite; старый рабочий профиль не перезаписывается.
+          - Снимок или текст выбирает сам пользователь. Локальное распознавание → проверяемые кандидаты → явное подтверждение → история ручных наблюдений, не продаж и не live-наличия. Нет автоматического захвата экрана, чтения процесса игры или игровых действий.
+          - Общий переключатель эффектов NEXORA может временно отключить декоративные волны внутри авторизованного модуля; локальные настройки не изменяются.
+          - Реальные игровые покупки отсутствуют; отсутствие санкций игрового проекта не гарантируется. Сборка не подписана цифровой подписью; это предварительная версия.
           NOTES
           gh release create "$tag" \
             VEXORA-0.1.0-Portable.exe VEXORA-0.1.0-Setup.exe VEXORA-0.1.0-Windows-x64.zip SHA256SUMS.txt source-commit.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
-            --title 'VEXORA 0.1.0 RC5' --notes-file "$RUNNER_TEMP/vexora-rc.md"
+            --title 'VEXORA 0.1.0 RC6' --notes-file "$RUNNER_TEMP/vexora-rc.md"
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')" == "$GITHUB_SHA" ]]
           [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '(.isPrerelease and (.isDraft | not))')" == true ]]
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url

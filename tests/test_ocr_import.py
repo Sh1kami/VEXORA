@@ -6,9 +6,11 @@ from tempfile import TemporaryDirectory
 import io
 import json
 import os
+import runpy
 import subprocess
 import sqlite3
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -54,6 +56,23 @@ class ParseTests(unittest.TestCase):
             for forbidden in ("VEXORA_API_TOKEN","VEXORA_TELEGRAM_TOKEN","HTTP_PROXY","GAME_SETTING"):
                 self.assertNotIn(forbidden,env)
                 self.assertNotIn(forbidden,_worker_environment())
+
+    def test_desktop_ocr_worker_dispatch_precedes_all_profile_and_server_imports(self):
+        launcher=Path(__file__).resolve().parents[1]/"desktop"/"launcher.py"
+        session=Path(tempfile.gettempdir())/"vexora-ocr-worker-synthetic"
+        # Frozen worker enters desktop/launcher.py with no Windows HOME or
+        # LOCALAPPDATA. Forbid app/config imports entirely so this regression
+        # is testable even on POSIX and before PyInstaller packaging.
+        for extra,expected in (([],0),(["--browser"],3)):
+            argv=[str(launcher),"--ocr-worker","probe","--ocr-session",str(session),*extra]
+            with patch.object(sys,"argv",argv),patch.dict(sys.modules,{
+                    "vexora.app":None,"vexora.config":None,"uvicorn":None}),patch(
+                    "vexora.ocr_worker.run_worker",return_value=0) as worker:
+                with self.assertRaises(SystemExit) as result:
+                    runpy.run_path(str(launcher),run_name="__main__")
+                self.assertEqual(result.exception.code,expected)
+                if expected==0:worker.assert_called_once_with("probe",session)
+                else:worker.assert_not_called()
 
     def test_frozen_worker_uses_clean_documented_pyinstaller_reset(self):
         with patch.object(sys,"frozen",True,create=True),patch.dict("os.environ",{

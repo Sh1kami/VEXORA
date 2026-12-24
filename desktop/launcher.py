@@ -2,14 +2,45 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
+import sys
+
+if __package__ in (None, "") and not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+def _dispatch_ocr_worker(argv: list[str]) -> int:
+    """Internal worker has no desktop imports, app config, DB or profile."""
+    class WorkerParser(argparse.ArgumentParser):
+        def error(self, _message):
+            raise ValueError("Invalid OCR worker arguments")
+
+    parser=WorkerParser(add_help=False,allow_abbrev=False)
+    parser.add_argument("--ocr-worker",choices=("probe","recognize"),required=True)
+    parser.add_argument("--ocr-session",type=Path,required=True)
+    try:
+        args=parser.parse_args(argv)
+    except (ValueError,argparse.ArgumentError):
+        return 3
+    from vexora.ocr_worker import run_worker
+    return run_worker(args.ocr_worker,args.ocr_session)
+
+
+# This must execute before importing vexora.app, whose module-level app
+# resolves the user's data directory. The deliberately credential/profile-free
+# OCR subprocess is not a desktop or server process, especially on Windows
+# where Path.home() cannot resolve a profile without HOME variables.
+if __name__ == "__main__" and any(
+        arg.split("=",1)[0] in {"--ocr-worker","--ocr-session"} for arg in sys.argv[1:]):
+    sys.exit(_dispatch_ocr_worker(sys.argv[1:]))
+
+
 from dataclasses import replace
 import json
 import logging
 import os
-from pathlib import Path
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -17,9 +48,6 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 import webbrowser
 
 import uvicorn
-
-if __package__ in (None, "") and not getattr(sys, "frozen", False):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vexora.app import create_app
 from vexora.config import Config, EMBED_PARENT_ORIGINS, valid_embed_token
@@ -503,17 +531,7 @@ def main() -> int:
     parser.add_argument("--embedded-core", action="store_true", help="Фоновое ядро под управлением NEXORA")
     parser.add_argument("--ready-file", type=Path, help="Новый JSON-файл готовности сеанса NEXORA")
     parser.add_argument("--stop-file", type=Path, help="Маркер остановки сеанса NEXORA")
-    parser.add_argument("--ocr-worker", choices=("probe","recognize"),help=argparse.SUPPRESS)
-    parser.add_argument("--ocr-session", type=Path,help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.ocr_worker:
-        if (not args.ocr_session or args.embedded_core or args.ready_file or args.stop_file or
-            args.demo or args.hidden or args.browser or args.smoke_test):
-            return 3
-        from vexora.ocr_worker import run_worker
-        return run_worker(args.ocr_worker,args.ocr_session)
-    if args.ocr_session:
-        return 3
     if args.embedded_core:
         if not args.ready_file or not args.stop_file or args.demo or args.hidden or args.browser or args.smoke_test:
             parser.error("Встроенный режим требует --ready-file и --stop-file без других режимов")

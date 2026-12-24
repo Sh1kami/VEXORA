@@ -182,6 +182,16 @@ class LocalAccess:
         token = self.config.api_token
         api = req.url.path.startswith("/api/") or req.url.path == "/api"
         health = req.url.path == "/healthz"
+        embedded = self.config.embedded_parent_origin is not None
+        if embedded:
+            # Embedded mode is loopback-only even if a valid bearer token is
+            # supplied; no external binding or alternate Host is permitted.
+            server = scope.get("server")
+            expected_host = f"127.0.0.1:{server[1]}" if server and server[1] != 80 else "127.0.0.1"
+            if not local or host != expected_host:
+                await JSONResponse({"detail": "Встроенный режим доступен только локально"},
+                                   status_code=403)(scope, receive, send)
+                return
         if (not local and not token) or (api and token and not self._authorized(req, token)):
             response = JSONResponse({"detail": "Требуется локальный доступ или действующий API-токен"},
                                     status_code=401, headers={"WWW-Authenticate": "Bearer"})
@@ -238,8 +248,20 @@ class LocalAccess:
             if message["type"] == "http.response.start":
                 message.setdefault("headers", []).extend([
                     (b"x-content-type-options", b"nosniff"), (b"referrer-policy", b"no-referrer"),
-                    (b"x-frame-options", b"DENY"),
                 ])
+                if embedded and not api:
+                    # CSP supports an exact ancestor unlike obsolete X-Frame-
+                    # Options ALLOW-FROM. No script or HTTP API outside this origin.
+                    csp = (
+                        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                        "img-src 'self' https: data:; font-src 'self' data:; connect-src 'self'; "
+                        "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+                        "frame-ancestors " + self.config.embedded_parent_origin
+                    )
+                    message["headers"].append((b"content-security-policy", csp.encode("ascii")))
+                    message["headers"].append((b"cache-control", b"no-store"))
+                else:
+                    message["headers"].append((b"x-frame-options", b"DENY"))
                 if api:
                     message["headers"].append((b"cache-control", b"no-store"))
             await send(message)
@@ -357,6 +379,12 @@ def create_app(config: Config | None = None, provider=None) -> FastAPI:
             },
             "telegram": {"configured": config.telegram_configured},
         }
+
+    if config.embedded_parent_origin is not None:
+        @app.get("/__vexora_embed", include_in_schema=False)
+        def embed_configuration():
+            # Public within the strict loopback origin, contains NO credential.
+            return {"protocol": 1, "parent_origin": config.embedded_parent_origin}
 
     @app.get("/healthz")
     def health():

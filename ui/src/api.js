@@ -35,3 +35,69 @@ export function query(values) {
   const str = params.toString()
   return str ? '?' + str : ''
 }
+
+// A child iframe learns the permitted parent origin from its own loopback
+// server, never from document.referrer, the URL, or a message payload.
+const EMBED_ORIGINS = new Set([
+  'http://tauri.localhost', 'https://tauri.localhost',
+  'http://localhost:1420', 'http://127.0.0.1:1420',
+])
+export async function initializeEmbeddedAuth() {
+  if (window.parent === window) return false
+  const response = await fetch('/__vexora_embed', {
+    cache: 'no-store', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(5000),
+  })
+  if (!response.ok) throw new Error('Встроенный режим не подтверждён')
+  const config = await response.json()
+  if (config.protocol !== 1 || !EMBED_ORIGINS.has(config.parent_origin)) {
+    throw new Error('Встроенный режим не подтверждён')
+  }
+  const parent = window.parent
+  const parentOrigin = config.parent_origin
+  return new Promise((resolve, reject) => {
+    let done = false
+    let verifying = false
+    let retry, deadline
+    function cleanup() {
+      done = true
+      clearInterval(retry)
+      clearTimeout(deadline)
+      window.removeEventListener('message', receive)
+    }
+    function ready() {
+      if (!done && !verifying) parent.postMessage({ type: 'vexora:ready', protocol: 1 }, parentOrigin)
+    }
+    async function receive(event) {
+      if (done || verifying || event.source !== parent || event.origin !== parentOrigin) return
+      const data = event.data
+      if (!data || data.type !== 'vexora:auth' || data.protocol !== 1 ||
+          typeof data.token !== 'string' || !/^[A-Za-z0-9_-]{43,128}$/.test(data.token)) return
+      verifying = true
+      setToken(data.token)
+      try {
+        // A successful authenticated same-origin API response is the final
+        // handshake. The credential remains in this module's memory only.
+        const status = await request('/status')
+        if (done) return
+        if (status?.mode !== 'production') throw new Error('Invalid embedded status')
+        cleanup()
+        parent.postMessage({ type: 'vexora:authenticated', protocol: 1 }, parentOrigin)
+        resolve(true)
+      } catch {
+        if (!done) {
+          setToken('')
+          verifying = false
+          ready()
+        }
+      }
+    }
+    window.addEventListener('message', receive)
+    retry = setInterval(ready, 500)
+    deadline = setTimeout(() => {
+      cleanup()
+      setToken('')
+      reject(new Error('Авторизация модуля VEXORA не завершена'))
+    }, 12000)
+    ready()
+  })
+}

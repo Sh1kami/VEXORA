@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 import webbrowser
 
 import uvicorn
@@ -22,7 +22,7 @@ if __package__ in (None, "") and not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vexora.app import create_app
-from vexora.config import Config
+from vexora.config import Config, EMBED_PARENT_ORIGINS, valid_embed_token
 
 LOG = logging.getLogger("vexora.desktop")
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
@@ -308,6 +308,175 @@ class WindowsShell:
                 self.tray.stop()
 
 
+class EmbeddedParent:
+    """Stop the child on parent loss, even without a stop marker.
+
+    Windows holds a synchronization handle to the original NEXORA PID, rather
+    than reopening a potentially reused numeric PID on every poll. This also
+    handles the PyInstaller bootloader/inner process distinction.
+    """
+
+    def __init__(self, raw_pid: str | None):
+        self.pid = None
+        self.handle = None
+        self.kernel = None
+        if raw_pid is None:
+            return
+        if not raw_pid.isascii() or not raw_pid.isdigit() or len(raw_pid) > 10:
+            raise ValueError("Некорректный идентификатор родительского процесса")
+        self.pid = int(raw_pid)
+        if not 1 < self.pid <= 0xFFFFFFFF or self.pid == os.getpid():
+            raise ValueError("Некорректный идентификатор родительского процесса")
+        if WINDOWS:
+            import ctypes
+            from ctypes import wintypes
+            self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            self.kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            self.kernel.OpenProcess.restype = wintypes.HANDLE
+            self.kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            self.kernel.WaitForSingleObject.restype = wintypes.DWORD
+            self.kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+            self.kernel.CloseHandle.restype = wintypes.BOOL
+            self.handle = self.kernel.OpenProcess(0x00100000, False, self.pid)  # SYNCHRONIZE
+            if not self.handle:
+                raise RuntimeError("Родительский процесс недоступен")
+
+    def alive(self) -> bool:
+        if self.pid is None:
+            return True
+        if WINDOWS:
+            return self.kernel.WaitForSingleObject(self.handle, 0) == 0x102  # WAIT_TIMEOUT = alive
+        try:
+            os.kill(self.pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except (PermissionError, OverflowError, OSError):
+            return False
+
+    def close(self) -> None:
+        if self.handle:
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
+def _embedded_paths(ready: Path, stop: Path) -> tuple[Path, Path]:
+    # Require a fresh, existing session directory supplied by NEXORA. The
+    # directory is private to the user, and only the readiness file is written.
+    if not ready.is_absolute() or not stop.is_absolute() or not ready.name or not stop.name:
+        raise ValueError("Требуются абсолютные пути файлов сеанса")
+    parent = ready.parent.resolve(strict=True)
+    if not parent.is_dir() or parent != stop.parent.resolve(strict=True):
+        raise ValueError("Файлы сеанса должны находиться в одной существующей папке")
+    ready, stop = parent / ready.name, parent / stop.name
+    if ready == stop or os.path.normcase(str(ready)) == os.path.normcase(str(stop)):
+        raise ValueError("Файлы готовности и остановки должны различаться")
+    if os.path.lexists(ready):
+        raise ValueError("Файл готовности должен быть новым")
+    return ready, stop
+
+
+def _write_embedded_ready(path: Path, url: str) -> None:
+    fd, name = tempfile.mkstemp(prefix=".vexora-ready-", suffix=".tmp", dir=path.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump({"protocol": 1, "url": url + "/", "pid": os.getpid()}, stream,
+                      ensure_ascii=True, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.path.lexists(path):
+            raise FileExistsError("Файл готовности уже существует")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _probe_embedded(core: Core, origin: str) -> None:
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *_args, **_kwargs):
+            return None
+    # No proxy or redirects for a local bearer credential, even if shell proxy
+    # variables were inherited from the parent.
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    with opener.open(Request(core.url + "/api/status", headers={
+        "Authorization": "Bearer " + core.config.api_token,
+    }), timeout=4) as response:
+        status = json.load(response)
+        if status.get("mode") != "production":
+            raise RuntimeError("Неверный режим ядра")
+    with opener.open(core.url + "/__vexora_embed", timeout=4) as response:
+        if json.load(response) != {"protocol": 1, "parent_origin": origin}:
+            raise RuntimeError("Протокол встроенного ядра не подтверждён")
+    with opener.open(core.url + "/", timeout=4) as response:
+        if response.headers.get_content_type() != "text/html":
+            raise RuntimeError("Интерфейс VEXORA не собран")
+
+
+def run_embedded(ready_file: Path, stop_file: Path) -> int:
+    """NEXORA-owned local service; never open a window, tray icon or browser."""
+    core = lock = parent = None
+    published = False
+    try:
+        ready, stop = _embedded_paths(ready_file, stop_file)
+        raw_token = os.environ.get("VEXORA_API_TOKEN", "")
+        origin = os.environ.get("VEXORA_EMBED_PARENT_ORIGIN", "")
+        if not valid_embed_token(raw_token) or origin not in EMBED_PARENT_ORIGINS:
+            raise ValueError("Отсутствует действительный ключ или родительский источник")
+        config = Config.from_env()
+        if config.demo:
+            raise ValueError("Встроенный режим не использует демонстрационную базу")
+        config = replace(config, allowed_hosts=("127.0.0.1",), embedded_parent_origin=origin)
+        parent = EmbeddedParent(os.environ.get("VEXORA_EMBED_PARENT_PID"))
+
+        def stopping() -> bool:
+            return os.path.lexists(stop) or not ready.parent.is_dir() or not parent.alive()
+
+        if stopping():
+            return 0
+        # Reuse the existing VEXORA data and the same singleton lock as the
+        # standalone Windows launcher. Do not spawn a second monitor on it.
+        lock = SingleInstance(config.db_path.with_suffix(".desktop.lock"))
+        if not lock.claim():
+            LOG.error("VEXORA уже запущена в другом окне.")
+            return 4
+        if stopping():
+            return 0
+        core = Core(config, preferred_port=0)
+        core.start()
+        _probe_embedded(core, origin)
+        if stopping():
+            return 0
+        _write_embedded_ready(ready, core.url)
+        published = True
+        while not stopping():
+            if not core.thread.is_alive():
+                LOG.error("Встроенное ядро завершилось до остановки сеанса.")
+                return 5
+            core.thread.join(0.2)
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except (ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
+        # Do not emit arbitrary exception text, inherited environment, paths,
+        # bearer token, or local data in embedded process output.
+        LOG.error("Не удалось запустить встроенное ядро VEXORA (%s).", type(exc).__name__)
+        return 3
+    finally:
+        if core is not None:
+            core.stop()
+        if lock is not None:
+            lock.release()
+        if parent is not None:
+            parent.close()
+        if published:
+            try:
+                ready.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def test_bundled_core():
     with tempfile.TemporaryDirectory(prefix="vexora-smoke-") as tmp:
         cfg = replace(Config.from_env(), db_path=Path(tmp) / "smoke.sqlite3", demo=False,
@@ -331,8 +500,18 @@ def main() -> int:
     parser.add_argument("--hidden", action="store_true", help="Запустить в трее Windows")
     parser.add_argument("--browser", action="store_true", help="Открыть UI в системном браузере")
     parser.add_argument("--smoke-test", action="store_true", help="Проверить пакет без GUI и пользовательских данных")
+    parser.add_argument("--embedded-core", action="store_true", help="Фоновое ядро под управлением NEXORA")
+    parser.add_argument("--ready-file", type=Path, help="Новый JSON-файл готовности сеанса NEXORA")
+    parser.add_argument("--stop-file", type=Path, help="Маркер остановки сеанса NEXORA")
     args = parser.parse_args()
+    if args.embedded_core:
+        if not args.ready_file or not args.stop_file or args.demo or args.hidden or args.browser or args.smoke_test:
+            parser.error("Встроенный режим требует --ready-file и --stop-file без других режимов")
+    elif args.ready_file or args.stop_file:
+        parser.error("Файлы сеанса доступны только в --embedded-core")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if args.embedded_core:
+        return run_embedded(args.ready_file, args.stop_file)
     if args.smoke_test:
         return test_bundled_core()
     if args.demo:

@@ -2,12 +2,27 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 
 def enabled(value: str | None) -> bool:
     return bool(value and value.strip().lower() in {"1", "true", "yes", "on"})
+
+
+# Exact WebView origins only. No wildcard, arbitrary remote origin, or file://.
+EMBED_PARENT_ORIGINS = frozenset({
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "http://localhost:1420",
+    "http://127.0.0.1:1420",
+})
+EMBED_TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}", re.ASCII)
+
+
+def valid_embed_token(value: str) -> bool:
+    return isinstance(value, str) and EMBED_TOKEN.fullmatch(value) is not None
 
 
 def default_data_dir() -> Path:
@@ -25,6 +40,16 @@ class Config:
     telegram_configured: bool = False
     max_body_bytes: int = 5 * 1024 * 1024
     start_monitor: bool = True
+    embedded_parent_origin: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.embedded_parent_origin is not None:
+            if self.embedded_parent_origin not in EMBED_PARENT_ORIGINS:
+                raise ValueError("Неподдерживаемый источник родительского WebView")
+            if not valid_embed_token(self.api_token):
+                raise ValueError("Для встроенного режима необходим случайный ключ сеанса")
+            if self.demo or self.allowed_hosts != ("127.0.0.1",):
+                raise ValueError("Встроенный режим работает только через отдельный локальный сеанс")
 
     @classmethod
     def from_env(cls) -> Config:

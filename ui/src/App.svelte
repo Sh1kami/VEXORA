@@ -824,7 +824,7 @@
                 <div><span>Минимум наблюдений</span><b>{activeRows(analytics).length ? money(Math.min(...activeRows(analytics).map(r=>r.price))) : '—'}</b></div>
                 <div><span>Максимум наблюдений</span><b>{activeRows(analytics).length ? money(Math.max(...activeRows(analytics).map(r=>r.price))) : '—'}</b></div>
               </div>
-              {#if activeRows(analytics).length}<div class="table-wrap"><table><thead><tr><th>Время наблюдения</th><th>Цена за единицу</th><th>Количество</th><th>Источник</th></tr></thead><tbody>{#each activeRows(analytics) as row}<tr><td>{time(row.observed_at)}</td><td>{money(row.price)}</td><td>{number(row.quantity)}</td><td>{row.source==='manual:screenshot-ocr'?'Ручной снимок · OCR':row.source==='manual:ocr-text'?'Ручной текст':row.source}</td></tr>{/each}</tbody></table></div>{/if}
+              {#if activeRows(analytics).length}<div class="table-wrap"><table><thead><tr><th>Время наблюдения</th><th>Цена за единицу</th><th>Количество</th><th>Источник</th></tr></thead><tbody>{#each activeRows(analytics) as row}<tr><td>{time(row.observed_at)}</td><td>{money(row.price)}</td><td>{row.quote_basis==='visible_unit_ask'?'Не считано':number(row.quantity)}</td><td>{row.quote_basis==='visible_unit_ask'?'Экран · цена за 1 шт.':row.source==='manual:screenshot-ocr'?'Ручной снимок · OCR':row.source==='manual:ocr-text'?'Ручной текст':row.source}</td></tr>{/each}</tbody></table></div>{/if}
               <div class="line-note">Показано до 100 последних наблюдений. История продаж рассчитывается отдельно.</div>
             {:else}
             <div class="analytics-details">
@@ -948,7 +948,7 @@
           {#if notifications.length}
             <div class="compact-list notifications-list">
               {#each notifications as n (n.id)}
-                <div class="compact-row"><span class="item-symbol"><Icon name="bell" size={18}/></span><span class="compact-copy"><b>{n.title ?? n.name ?? label(n.kind)}</b><span>{n.message ?? n.body ?? n.text ?? (label(n.kind) + ' · ' + money(n.price))}</span><small>{time(n.created_at ?? n.sent_at)}</small></span>{#if !isRead(n)}<button class="button tertiary" disabled={busy} onclick={() => markRead(n)} title="Отметить прочитанным"><Icon name="check" size={17}/> Прочитано</button>{:else}<span class="badge quiet">Прочитано</span>{/if}</div>
+                <div class="compact-row"><span class="item-symbol"><Icon name="bell" size={18}/></span><span class="compact-copy"><b>{n.title ?? n.name ?? label(n.kind)}</b><span>{n.message ?? n.body ?? n.text ?? (label(n.kind) + ' · ' + money(n.price))}</span>{#if n.market_evidence?.sales_count}<small>Записей продаж: {number(n.market_evidence.sales_count)} · {time(n.market_evidence.sale_data_through)} · {(n.market_evidence.sale_sources||[]).join(', ')} · достоверность {percent(n.confidence)}</small>{/if}<small>{time(n.created_at ?? n.sent_at)}</small></span>{#if !isRead(n)}<button class="button tertiary" disabled={busy} onclick={() => markRead(n)} title="Отметить прочитанным"><Icon name="check" size={17}/> Прочитано</button>{:else}<span class="badge quiet">Прочитано</span>{/if}</div>
               {/each}
             </div>
           {:else}<Empty icon="bell" title={loading ? 'Загружаем центр уведомлений' : 'Уведомлений пока нет'} description="Рыночные события появятся здесь. Виртуальные сделки не исполняются в игре."/>{/if}
@@ -995,22 +995,24 @@
       {:else if modal === 'opportunity'}
         <p class="modal-copy"><b>{modalItem?.name ?? modalItem?.item_id}</b> · {label(modalItem?.kind)}</p>
         <div class="detail-list modal-details">
-          <div><span>Цена объявления</span><b>{money(modalItem?.price)}</b></div><div><span>Рыночная медиана</span><b>{money(modalItem?.market_price)}</b></div>
+          <div><span>{modalItem?.detail?.quote_basis==='visible_unit_ask'?'Цена за 1 шт.':'Цена объявления'}</span><b>{money(modalItem?.price)}</b></div><div><span>Рыночная медиана</span><b>{money(modalItem?.market_price)}</b></div>
           <div><span>Скидка / чистая прибыль</span><b>{percent(modalItem?.discount_pct)} / {money(modalItem?.net_profit)}</b></div><div><span>Достоверность</span><b>{percent(modalItem?.confidence)}</b></div>
-          <div><span>Источник / ID</span><b>{label(modalItem?.source)} / {modalItem?.listing_id ?? '—'}</b></div>
+          <div><span>Источник / ID</span><b>{modalItem?.source==='manual:screen-monitor'?'Экран · OCR / ID лота не считывался':label(modalItem?.source)+' / '+(modalItem?.listing_id ?? '—')}</b></div>
           <div><span>Источник видел</span><b>{time(modalItem?.observed_at)}</b></div><div><span>Время обнаружения</span><b>{time(modalItem?.detected_at)}</b></div>
         </div>
         <div class="line-note compact"><Icon name="info" size={17}/> Цена и доступность относятся к моменту наблюдения. Без живого источника перепроверить актуальность нельзя.</div>
+        {#if modalItem?.detail?.quote_basis==='visible_unit_ask'}<div class="line-note compact">Размер лота не считывался. Скидка и прибыль рассчитаны за одну единицу; это не подтверждённое предложение о продаже.</div>{/if}
+        {#if modalItem?.detail?.sales_count}<div class="line-note compact">Записей продаж: {number(modalItem.detail.sales_count)} · по {time(modalItem.detail.sale_data_through)} · источники: {(modalItem.detail.sale_sources||[]).join(', ')} · OCR {percent(modalItem.detail.ocr_confidence)}.</div>{/if}
         {#if listingReview}
           <div class="detail-list modal-details"><div><span>Актуальность</span><b>Не подтверждена · последнее наблюдение</b></div><div><span>Последняя известная цена</span><b>{money(listingReview.latest?.price)}</b></div></div>
-          {#if listingReview.history?.length}<div class="table-wrap"><table><thead><tr><th>Наблюдение</th><th>Цена</th><th>Кол-во</th></tr></thead><tbody>{#each listingReview.history.slice(0,8) as row}<tr><td>{time(row.observed_at)}</td><td>{money(row.price)}</td><td>{number(row.quantity)}</td></tr>{/each}</tbody></table></div>{/if}
+          {#if listingReview.history?.length}<div class="table-wrap"><table><thead><tr><th>Наблюдение</th><th>Цена</th><th>Кол-во</th></tr></thead><tbody>{#each listingReview.history.slice(0,8) as row}<tr><td>{time(row.observed_at)}</td><td>{money(row.price)}</td><td>{row.quote_basis==='visible_unit_ask'?'Не считано':number(row.quantity)}</td></tr>{/each}</tbody></table></div>{/if}
         {/if}
         {#if embedded && safeImage(modalItem?.url ?? modalItem?.listing_url)}
           <label class="field">Ссылка источника<input aria-label="Ссылка источника" readonly value={safeImage(modalItem?.url ?? modalItem?.listing_url)} onclick={(e) => e.currentTarget.select()}/><small>Скопируйте ссылку и откройте её в браузере. Встроенный модуль не создаёт всплывающие окна.</small></label>
         {/if}
         <div class="modal-actions button-row">
           <button class="button secondary" disabled={busy} onclick={reviewListing}>Последнее наблюдение</button>
-          <button class="button primary" onclick={() => openDialog(portfolios.length ? 'buy' : 'newPortfolio',modalItem)}><Icon name="wallet" size={17}/> В симуляцию</button>
+          {#if modalItem?.detail?.quote_basis!=='visible_unit_ask'}<button class="button primary" onclick={() => openDialog(portfolios.length ? 'buy' : 'newPortfolio',modalItem)}><Icon name="wallet" size={17}/> В симуляцию</button>{/if}
           <button class="button secondary" onclick={() => { const item=modalItem; closeDialog(); void startAnalytics(item) }}>История цен</button>{#if !embedded && safeImage(modalItem?.url ?? modalItem?.listing_url)}<a class="button tertiary" href={safeImage(modalItem?.url ?? modalItem?.listing_url)} rel="noopener noreferrer" target="_blank"><Icon name="external" size={16}/> Источник</a>{/if}
           <button class="button tertiary" disabled={busy} onclick={() => hideOpportunity(modalItem)}>{modalItem?.status==='ignored' ? 'Вернуть' : 'Игнорировать'}</button>
         </div>

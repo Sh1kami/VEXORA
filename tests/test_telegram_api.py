@@ -141,6 +141,9 @@ class TelegramAPI(unittest.TestCase):
     def test_screen_monitor_separate_opt_in_and_private_delivery(self):
         self.pair(enable=True)
         self.catalog('coat','Тестовая куртка');self.watch('coat')
+        self.api('/settings','PATCH',{'fee_bps':100})
+        self.import_('sales',[{'server':'Phoenix','item_id':'coat','sale_id':f's{i}',
+                              'price':100000,'sold_at':stamp(i+1)} for i in range(20)])
         start={"server":"Phoenix","title":"Majestic RP","marker":"Marketplace","interval":3,
                "header":{"x":0,"y":0,"width":400,"height":50},"rows":{"x":0,"y":100,"width":700,"height":400},"confirmed":True}
         def wait_event(expected_price):

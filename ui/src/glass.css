@@ -222,3 +222,48 @@
    final explanatory text or the last form controls at the scroll endpoint. */
 .app-shell.simple .page:is([data-route="telegram"],[data-route="monitor"]){padding-bottom:calc(138px + env(safe-area-inset-bottom,0px))}
 .app-shell.simple .page:is([data-route="telegram"],[data-route="monitor"]) :is(button,input,select,a){scroll-margin-bottom:110px}
+
+
+/* Keep the native NEXORA canvas (including its opacity and desktop blur)
+   visible through the cross-origin frame. The standalone application retains
+   its own sensible dark backing. Never apply opacity to the whole iframe. */
+html.embedded-vexora,html.embedded-vexora body,html.embedded-vexora #app,
+html.embedded-vexora .app-shell,
+html.embedded-vexora .app-shell[data-optical=minimal]{background:transparent}
+html.embedded-vexora .app-shell{--glass-material:32 36 47;--glass-deep:10 13 18}
+html.embedded-vexora .app-shell .topbar{background:transparent;box-shadow:none}
+html.embedded-vexora .app-shell[data-optical=minimal] :is(.topbar,.sidebar,.glass,.panel,.signal-bar,.bottom-dock){background:rgb(var(--glass-deep)/.38)!important}
+html.embedded-vexora .app-shell .hero{background:var(--glass-hover),var(--glass-tint)}
+html.embedded-vexora .app-shell .screen-card{background:var(--glass-tint)}
+/* The desktop modal retains its darker contrast backing for readability. */
+
+/* Only vertical page/sidebar scrolling is needed here. The nav is a
+   constrained scroll container *inside* its rounded card, leaving the
+   server chip and footer visible. Tables retain their own horizontal scroll. */
+html,body{max-width:100%;overflow-x:hidden;scrollbar-width:none}
+html::-webkit-scrollbar,body::-webkit-scrollbar,
+.app-shell .sidebar nav::-webkit-scrollbar{display:none}
+.app-shell .sidebar{min-width:0;min-height:0;overflow:hidden;gap:10px;backdrop-filter:none;-webkit-backdrop-filter:none}
+.app-shell .sidebar .workspace-tag{flex:none;min-width:0}
+.app-shell .sidebar .workspace-info{min-width:0;overflow-wrap:anywhere}
+.app-shell .sidebar nav{flex:1 1 auto;min-height:0;min-width:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;overscroll-behavior:contain}
+.app-shell .sidebar .nav-item span{min-width:0;overflow-wrap:anywhere}
+.app-shell .sidebar .nav-item svg,.app-shell .sidebar .nav-item i{flex:none}
+.app-shell .sidebar-footer{flex:none;min-width:0;white-space:normal;line-height:1.25}
+.app-shell .sidebar-footer svg,.app-shell .sidebar-footer .version{flex:none}
+.app-shell .sidebar-footer span:not(.version){min-width:0;overflow-wrap:anywhere}
+.app-shell .page{min-width:0}
+@media(max-width:980px) and (min-width:891px){.app-shell .dashboard-grid{grid-template-columns:minmax(0,1fr)}}
+@media(forced-colors:active){
+  html.embedded-vexora .app-shell :is(.topbar,.sidebar,.glass,.panel,.signal-bar,.bottom-dock){background:Canvas!important;box-shadow:none}
+}
+/* At common desktop heights use a denser navigation, keeping Settings visible
+   where possible. At smaller heights wheel/keyboard scroll the inner nav. */
+@media(max-height:820px){
+  .app-shell .sidebar .nav-item{min-height:34px;padding-block:6px;margin-block:1px}
+  .app-shell .sidebar .nav-section{padding-block:8px 4px}
+  .app-shell .sidebar .nav-item svg{width:17px;height:17px}
+}
+@media(max-width:890px){
+  html.embedded-vexora .app-shell .sidebar.open{background:rgb(var(--glass-deep)/.94)}
+}

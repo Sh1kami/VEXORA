@@ -47,7 +47,7 @@ def serve(src, dst, recognize):
         mode = src.read(1)
         if not mode:
             return 0
-        if mode not in (b'H', b'R'):
+        if mode not in (b'H', b'R', b'D'):
             return 3
         size, = struct.unpack(">I", read_exact(src, 4))
         if not 0 < size <= MAX_BYTES:
@@ -77,7 +77,7 @@ def run_pipe_worker():
                 with Image.open(io.BytesIO(data)) as image:
                     if image.format != "PNG" or image.mode != "L" or image.width*image.height > MAX_PIXELS:
                         raise ValueError("image")
-                    api.SetPageSegMode(tesserocr.PSM.SINGLE_LINE if mode == b'H' else tesserocr.PSM.SINGLE_BLOCK)
+                    api.SetPageSegMode(tesserocr.PSM.SINGLE_LINE if mode == b'H' else tesserocr.PSM.SPARSE_TEXT if mode == b'D' else tesserocr.PSM.SINGLE_BLOCK)
                     api.SetImage(image)
                     api.Recognize(timeout=5000)
                     it = api.GetIterator()
@@ -90,6 +90,12 @@ def run_pipe_worker():
                             if current is None:
                                 current = {"text": (it.GetUTF8Text(line) or "").strip(),
                                            "confidence": it.Confidence(line), "min_word_confidence": 100.0}
+                            if mode == b'D':
+                                if "box" not in current:
+                                    current["box"] = it.BoundingBox(line)
+                                    current["words"] = []
+                                current["words"].append({"text":(it.GetUTF8Text(word) or "").strip(),
+                                                         "confidence":it.Confidence(word)})
                             current["min_word_confidence"] = min(current["min_word_confidence"], it.Confidence(word))
                             if it.IsAtFinalElement(line, word):
                                 if current["text"]:

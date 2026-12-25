@@ -1,0 +1,82 @@
+name: VEXORA marketplace passive preview QA
+
+# Deliberately branch-only: no release/tag job or production branch trigger.
+on:
+  push:
+    branches: ["preview/marketplace-passive-qa"]
+permissions:
+  contents: read
+
+jobs:
+  windows-preview:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            desktop/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Verify source and install required dependencies
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Checkout mismatch' }
+          python -m pip install -r requirements.txt -r desktop/requirements.txt "pyinstaller>=6,<7" playwright==1.62.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\scripts\Prepare-PortableOCR.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Native tests and consent gates
+        run: |
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/smoke_passive_native.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Embedded authorization and browser layout regressions
+        run: |
+          node --test ui/tests/embedded-auth.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm --prefix ui ci --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm --prefix ui run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m playwright install chromium
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($test in @('glass_preferences','embedded_preferences','capture_import','telegram_setup','embedded_glass_layout','screen_monitor_ui')) {
+            python "ui/tests/$test.py"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Package isolated one-file executable and frozen OCR regression
+        run: |
+          .\scripts\Build-Windows.ps1 -SkipUIBuild -SkipInstaller
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = Get-Item -LiteralPath 'dist/release/VEXORA-0.1.0-Portable.exe'
+          $digest = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $report = [ordered]@{
+            source_commit = (git rev-parse HEAD).Trim()
+            source_tree = (git rev-parse 'HEAD^{tree}').Trim()
+            size_bytes = $exe.Length
+            sha256 = $digest
+            runner = 'windows-2025'
+            release_published = $false
+            physical_game_validation = $false
+          }
+          $report | ConvertTo-Json | Set-Content -Encoding utf8 'dist/release/preview-proof.json'
+          Write-Host "Verified preview sidecar SHA256: $digest size: $($exe.Length)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VEXORA-marketplace-passive-preview-x64
+          path: |
+            dist/release/VEXORA-0.1.0-Portable.exe
+            dist/release/preview-proof.json
+          retention-days: 7
+          if-no-files-found: error

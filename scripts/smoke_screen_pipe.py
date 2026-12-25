@@ -5,6 +5,7 @@ Does not capture the desktop, launch a game, use a profile, or send network traf
 from __future__ import annotations
 
 import io
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import struct
@@ -19,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 from PIL import Image, ImageDraw, ImageFont
 from vexora.db import Database, ingest, set_settings, utc_now
 from vexora.ocr_import import _kill_worker, _worker_environment
-from vexora.screen_monitor import PipeOCR, ScreenMonitor, Window, SOURCE, has_marker, select_rows
+from vexora.screen_monitor import PipeOCR, ScreenMonitor, Window, SOURCE, has_marker, select_rows, select_detail_rows, parse_hover_aggregate
 from vexora.screen_ocr_worker import MAX_BYTES
 
 
@@ -38,6 +39,30 @@ def png(text):
             image.save(buf, format="PNG")
             return buf.getvalue()
 
+
+def detail_png():
+    with Image.new("L",(1600,400),255) as image:
+        draw=ImageDraw.Draw(image)
+        font_path=Path(os.environ.get("SystemRoot",r"C:\Windows"))/"Fonts"/"arial.ttf"
+        font=ImageFont.truetype(str(font_path),48)
+        for position,text in [((110,15),"Название"),((1120,15),"Цена за 1 шт."),
+                              ((40,130),"Synthetic"),((40,190),"Green Coat"),((1170,160),"$4000"),
+                              ((40,310),"Synthetic Purple Coat"),((1170,310),"$8000")]:
+            draw.text(position,text,fill=0,font=font)
+        with io.BytesIO() as buf:
+            image.save(buf,format="PNG")
+            return buf.getvalue()
+
+def tooltip_png():
+    with Image.new("L",(1000,300),255) as image:
+        draw=ImageDraw.Draw(image)
+        font_path=Path(os.environ.get("SystemRoot",r"C:\Windows"))/"Fonts"/"arial.ttf"
+        font=ImageFont.truetype(str(font_path),48)
+        for position,text in [((25,20),"22 дек. 23:23"),((25,110),"Ср. Цена: $3 875 000"),((25,200),"Продано: 2")]:
+            draw.text(position,text,fill=0,font=font)
+        with io.BytesIO() as buf:
+            image.save(buf,format="PNG")
+            return buf.getvalue()
 
 def protocol_case(exe, payload, expected):
     env = _worker_environment()
@@ -66,6 +91,13 @@ def main():
             require(has_marker(worker.read(b"H", header), "Marketplace"), "header recognition")
             require(not has_marker(worker.read(b"H", other), "Marketplace"), "wrong marker accepted")
             require(("synthetic", 4000) in select_rows(worker.read(b"R", rows), catalog), "strict price recognition")
+            variants=[{"item_id":"green","name":"Synthetic Green Coat","variant":"Green","enabled":1},
+                      {"item_id":"purple","name":"Synthetic Purple Coat","variant":"Purple","enabled":1}]
+            details=select_detail_rows(worker.read(b"D",detail_png()),variants)
+            require(set(details)=={("green",4000),("purple",8000)},"packaged detail-table recognition")
+            tooltip=parse_hover_aggregate(worker.read(b"R",tooltip_png()))
+            require(tooltip and tooltip["sales_count"]==2 and tooltip["average_price"]==3875000
+                    and not tooltip["item_verified"],"packaged tooltip aggregate recognition")
         finally:
             worker.close()
 
@@ -75,9 +107,15 @@ def main():
             db = Database(Path(path) / "synthetic.db")
             db.setup()
             with db.session(write=True) as conn:
-                set_settings(conn, {"server":"Phoenix", "monitor_enabled":True})
+                set_settings(conn, {"server":"Phoenix", "monitor_enabled":True, "fee_bps":100})
                 ingest(conn, [{"server":"Phoenix", "item_id":"synthetic", "name":"Synthetic Coat",
                     "source":"manual", "category":"Synthetic"}], "catalog")
+                # Screen notifications now require sufficient recent completed-sale
+                # evidence; target hits alone intentionally no longer alert.
+                now=datetime.now(timezone.utc)
+                ingest(conn,[{"server":"Phoenix","item_id":"synthetic","source":"manual",
+                    "sale_id":f"synthetic-{i}","price":100000,
+                    "sold_at":(now-timedelta(hours=i+1)).isoformat()} for i in range(20)],"sales")
                 conn.execute("INSERT INTO watchlist(server,item_id,enabled,target_price,strategy_id,created_at) VALUES('Phoenix','synthetic',1,5000,'balanced',?)", (utc_now(),))
             cfg = {"server":"Phoenix","title":"Majestic RP","marker":"Marketplace",
                    "header":{"x":0},"rows":{"x":10},"interval":3}

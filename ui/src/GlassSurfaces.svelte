@@ -18,7 +18,7 @@
       timer=0
       if(disposed||!shell)return
       const enabled=optical==='standard'&&!document.hidden&&!reduced.matches&&!forced.matches
-      const selectors=['.modal[open]','.bottom-dock','.hero','.sidebar:not(.open)','.panel','.signal-bar']
+      const selectors=['.modal[open]','.bottom-dock','.hero','.panel','.signal-bar']
       const visible=node=>{
         const r=node.getBoundingClientRect()
         return r.width>20&&r.height>20&&r.top<innerHeight&&r.bottom>0&&r.right>0&&r.left<innerWidth

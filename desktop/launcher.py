@@ -294,7 +294,9 @@ class WindowsShell:
                     continue
                 for row in rows:
                     cursor = max(cursor, int(row["id"]))
-                    if row.get("read"):
+                    # Screen-monitor popups have their own session-level
+                    # opt-in and rate limit; avoid duplicate tray notifications.
+                    if row.get("read") or row.get("source")=="manual:screen-monitor":
                         continue
                     name = str(row.get("name") or row.get("item_id") or "Рыночный сигнал")[:70]
                     price = row.get("price")

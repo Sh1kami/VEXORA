@@ -249,22 +249,33 @@ def _write_aggregate(conn, row):
     return "accepted"
 
 
+def public_listing(row):
+    """Project normalized unit quotes without implying a real lot quantity."""
+    if row is not None and row.get("quote_basis")=="visible_unit_ask":
+        row={**row,"quantity":None}
+    return row
+
+
 def _write_listing(conn, row):
+    basis=row.get("_quote_basis","declared")
+    if basis!="declared" and (basis!="visible_unit_ask" or row.get("source")!="manual:screen-monitor"
+                            or row.get("_active") or row.get("quantity",1)!=1):
+        raise DataError("Недопустимый тип наблюдения цены")
     values = (row["server"], row["id"], row["item_id"], row.get("source") or "manual",
               row["price"], _timestamp(row.get("listed_at")), _timestamp(row["observed_at"]),
-              row.get("variant") or "", row.get("quantity", 1), row.get("url"), int(row.get("_active", False)))
+              row.get("variant") or "", row.get("quantity", 1), row.get("url"), int(row.get("_active", False)),basis)
     existing = conn.execute(
-        "SELECT item_id,variant FROM listings WHERE server=? AND source=? AND id=?",
+        "SELECT item_id,variant,quote_basis FROM listings WHERE server=? AND source=? AND id=?",
         (values[0], values[3], values[1]),
     ).fetchone()
-    if existing and tuple(existing) != (values[2], values[7]):
+    if existing and tuple(existing) != (values[2], values[7], values[11]):
         raise DataError("Один ID объявления не может менять товар или комплектацию")
     matching = conn.execute(
-        "SELECT price,quantity FROM listing_history WHERE server=? AND source=? AND id=? AND observed_at=?",
+        "SELECT price,quantity,quote_basis FROM listing_history WHERE server=? AND source=? AND id=? AND observed_at=?",
         (values[0], values[3], values[1], values[6]),
     ).fetchone()
     if matching:
-        if tuple(matching) != (values[4], values[8]):
+        if tuple(matching) != (values[4], values[8], values[11]):
             raise DataError("Объявление одного источника имеет разные цены на одну временную метку")
         if values[10]:
             conn.execute(
@@ -273,16 +284,16 @@ def _write_listing(conn, row):
             )
         return "duplicate"
     conn.execute(
-        """INSERT INTO listings(server,id,item_id,source,price,listed_at,observed_at,variant,quantity,url,active)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(server,source,id) DO UPDATE SET
+        """INSERT INTO listings(server,id,item_id,source,price,listed_at,observed_at,variant,quantity,url,active,quote_basis)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(server,source,id) DO UPDATE SET
            price=excluded.price,observed_at=excluded.observed_at,quantity=excluded.quantity,active=excluded.active,
            listed_at=COALESCE(excluded.listed_at,listings.listed_at),url=COALESCE(excluded.url,listings.url)
            WHERE excluded.observed_at > listings.observed_at""",
         values,
     )
     conn.execute(
-        "INSERT INTO listing_history(server,id,source,observed_at,price,quantity) VALUES(?,?,?,?,?,?)",
-        (values[0], values[1], values[3], values[6], values[4], values[8]),
+        "INSERT INTO listing_history(server,id,source,observed_at,price,quantity,quote_basis) VALUES(?,?,?,?,?,?,?)",
+        (values[0], values[1], values[3], values[6], values[4], values[8], values[11]),
     )
     return "accepted"
 

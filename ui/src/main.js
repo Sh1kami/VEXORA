@@ -8,6 +8,7 @@ const target = document.getElementById('app')
 if (window.parent === window) {
   mount(App, { target })
 } else {
+  document.documentElement.classList.add('embedded-vexora')
   // Do not render the API error/auth dialog before the parent handoff. A
   // framed VEXORA session is only initialized after the verified handshake.
   initializeEmbeddedAuth()

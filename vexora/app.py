@@ -26,7 +26,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, mode
 from starlette.background import BackgroundTask
 
 from .config import Config
-from .db import (
+from .db import (public_listing,
     Database, DataError, all_strategies, catalog_item, get_settings, get_strategy,
     ingest, json_write, row_dict, rows_dict, seed_demo, set_settings, utc_now,
 )
@@ -443,6 +443,7 @@ def create_app(config: Config | None = None, provider=None, *, telegram_service=
         try:
             yield
         finally:
+            await app.state.disarm_screen_hotkeys()
             await screen_monitor.shutdown()
             monitor.stop()
             if task:
@@ -654,12 +655,12 @@ def create_app(config: Config | None = None, provider=None, *, telegram_service=
                 raise HTTPException(404, "Событие не найдено")
             event = matches[0]
             ref = (event["server"], event["source"], event["listing_id"])
-            latest = row_dict(conn.execute("SELECT * FROM listings WHERE server=? AND source=? AND id=?", ref).fetchone())
+            latest = public_listing(row_dict(conn.execute("SELECT * FROM listings WHERE server=? AND source=? AND id=?", ref).fetchone()))
             history = rows_dict(conn.execute(
-                """SELECT observed_at,price,quantity FROM listing_history WHERE server=? AND source=? AND id=?
+                """SELECT observed_at,price,quantity,quote_basis FROM listing_history WHERE server=? AND source=? AND id=?
                    ORDER BY observed_at DESC LIMIT 1000""", ref,
             ))
-            return {"event": event, "latest": latest, "history": history,
+            return {"event": event, "latest": latest, "history": [public_listing(row) for row in history],
                     "availability": "not_verified", "source": "last_observation"}
 
     @app.get("/api/notifications")
@@ -681,6 +682,10 @@ def create_app(config: Config | None = None, provider=None, *, telegram_service=
                 row["priority"] = detail.get("priority")
                 row["url"] = detail.get("url")
                 row["availability"] = detail.get("availability")
+                if row["source"] == "manual:screen-monitor":
+                    row["market_evidence"] = {key: detail.get(key) for key in
+                        ("ocr_confidence", "sales_count", "sale_data_through", "history_age_hours",
+                         "reference_period", "sale_sources", "price_basis", "quote_basis")}
             return results
 
     @app.get("/api/telegram")
@@ -915,6 +920,8 @@ def create_app(config: Config | None = None, provider=None, *, telegram_service=
                 price = event["price"]
                 if price is None:
                     raise DataError("Для события не наблюдалось цены объявления")
+                if detail.get("quote_basis")=="visible_unit_ask":
+                    raise DataError("Размер лота не считан: укажите количество вручную в виртуальной покупке")
                 if body.quantity > detail.get("listing_quantity", 1):
                     raise DataError("Симуляция не может купить больше наблюдавшегося предложения")
                 payload = {"item_id": event["item_id"], "server": event["server"], "price": price,
@@ -986,6 +993,8 @@ def create_app(config: Config | None = None, provider=None, *, telegram_service=
             for table in ("catalog", "historical_sales", "aggregates", "listings", "listing_history",
                           "watchlist", "notifications"):
                 data[table] = rows_dict(conn.execute("SELECT * FROM " + table))
+                if table in ("listings","listing_history"):
+                    data[table] = [public_listing(row) for row in data[table]]
             data.update(settings=get_settings(conn), strategies=all_strategies(conn),
                         opportunities=opportunity_rows(conn))
             engine = PaperTrading(conn)

@@ -10,7 +10,7 @@ import sqlite3
 
 from .db import (
     Database, DataError, catalog_item, get_settings, get_strategy,
-    ingest, json_write, rows_dict, utc_now,
+    ingest, json_write, rows_dict, utc_now, public_listing,
 )
 from .providers import MarketDataProvider, UnavailableProvider, normalize_records
 
@@ -71,7 +71,7 @@ def analyze_item(conn, server: str, item_id: str, variant: str | None = None) ->
     return {
         "item": item, "variant": cohort, "stats": stats,
         "sales": sales[:1000], "sales_history_truncated": len(sales) > 1000,
-        "aggregates": aggregates, "listings": listings,
+        "aggregates": aggregates, "listings": [public_listing(row) for row in listings],
         "evidence": {
             "individual_sales": bool(sales),
             "daily_aggregates": bool(aggregates),
@@ -136,7 +136,7 @@ def _insert_opportunity(conn, observed: dict, candidate: dict, now: datetime) ->
         "variant": observed.get("variant", ""),
         "url": observed.get("url"),
         "listed_at": observed.get("listed_at"),
-        "listing_quantity": observed.get("quantity", 1),
+        "listing_quantity": None if candidate.get("quote_basis")=="visible_unit_ask" else observed.get("quantity", 1),
         "availability": ("not_applicable" if observed.get("id") is None else
                          "observed_active" if candidate.get("availability_verified") else "unverified_snapshot"),
     }
@@ -166,6 +166,13 @@ def _insert_opportunity(conn, observed: dict, candidate: dict, now: datetime) ->
     else:
         amount = f"{price:,}".replace(",", " ")
         message = f'{observed["name"]} · {observed["server"]} · ${amount}.{note}'
+        if observed["source"] == "manual:screen-monitor":
+            if candidate.get("quote_basis")=="visible_unit_ask":
+                message += " Цена за 1 шт.; размер лота неизвестен."
+            reference = f'{candidate["market_median"]:,.0f}'.replace(",", " ")
+            message += (f' OCR {candidate["ocr_confidence"]:.0f}%. Медиана записей продаж ${reference}'
+                        f' ({candidate["sales_count"]} продаж, данные по {candidate["sale_data_through"]}).'
+                        ' Проверьте цену и наличие вручную.')
     conn.execute("INSERT INTO notifications(opportunity_id,title,message,created_at) VALUES(?,?,?,?)",
                  (opportunity_id, title, message, _as_stamp(now)))
     return opportunity_id, detail
@@ -202,7 +209,7 @@ def _simulate_if_opted_in(conn, opportunity_id, listing, candidate, rules, now) 
                      (result, portfolio_id, opportunity_id))
 
 
-def evaluate_watchlist(conn: sqlite3.Connection, now: datetime | None = None) -> int:
+def evaluate_watchlist(conn: sqlite3.Connection, now: datetime | None = None, *, screen_evidence=None) -> int:
     """Evaluate watched snapshots only. Return count of new, deduplicated events."""
     from .analytics import analyze_sales, evaluate_listing, evaluate_market_shift
 
@@ -233,27 +240,55 @@ def evaluate_watchlist(conn: sqlite3.Connection, now: datetime | None = None) ->
         if category_rules and row["category"] not in category_rules or exceptions and row["item_id"] in exceptions:
             continue
         for listing in latest():
-            if listing["source"] == "manual:screen-monitor" and (now-_as_time(listing["observed_at"])).total_seconds() > 60:
-                continue
+            screen = listing["source"] == "manual:screen-monitor"
+            if screen:
+                # Screen observations can only trigger in their original OCR
+                # transaction, with two-frame confidence; never re-alert from
+                # a generic historical poll or after changing strategy.
+                ocr = (screen_evidence or {}).get(listing["id"], {})
+                ocr_confidence = ocr.get("confidence",0)
+                if ocr_confidence < 85 or (now-_as_time(listing["observed_at"])).total_seconds() > 60:
+                    continue
             if not is_snapshot(listing["source"]) and not listing["active"]:
                 continue
             listing.update(name=row["name"], category=row["category"],
                            available=bool(listing["active"]) if not is_snapshot(listing["source"]) else None)
             variant = listing["variant"]
-            if variant not in cohort_stats:
-                sales = sales_history(conn, row["server"], row["item_id"], variant=variant, now=now)
-                cohort_stats[variant] = analyze_sales(sales, now=now, variant=variant,
-                                                      server=row["server"], item_id=row["item_id"])
+            if screen:
+                # Demo and visible OCR quote sources are not completed sales.
+                sales = [sale for sale in sales_history(conn, row["server"], row["item_id"], variant=variant, now=now)
+                         if sale["source"] != "demo" and sale["source"] not in
+                         {"manual:screen-monitor", "manual:screenshot-ocr", "manual:ocr-text"}]
+                stats = analyze_sales(sales, now=now, variant=variant, server=row["server"], item_id=row["item_id"])
+            else:
+                if variant not in cohort_stats:
+                    sales = sales_history(conn, row["server"], row["item_id"], variant=variant, now=now)
+                    cohort_stats[variant] = analyze_sales(sales, now=now, variant=variant,
+                                                          server=row["server"], item_id=row["item_id"])
+                stats = cohort_stats[variant]
             predecessor = conn.execute(
                 """SELECT price FROM listing_history WHERE server=? AND source=? AND id=?
                    AND observed_at<? AND price!=? ORDER BY observed_at DESC LIMIT 1""",
                 (listing["server"], listing["source"], listing["id"], listing["observed_at"], listing["price"]),
             ).fetchone()
             previous_price = predecessor["price"] if predecessor else None
-            candidate = evaluate_listing(listing, cohort_stats[variant], rules,
+            candidate = evaluate_listing(listing, stats, rules,
                                          previous_price=previous_price, now=now)
             if not candidate:
                 continue
+            if screen:
+                # A target or rare-item hit alone is informational, not an
+                # actionable market alert. Require sufficient real sale data
+                # even if a permissive user strategy would allow fewer.
+                if (not candidate.get("opportunity") or stats["sales_count"] < 5
+                    or stats["confidence"] < 60 or stats.get("stale")
+                    or stats.get("median") is None):
+                    continue
+                candidate.update(ocr_confidence=ocr_confidence, sales_count=stats["sales_count"],
+                    sale_data_through=stats["most_recent_sale_at"], history_age_hours=stats["history_age_hours"],
+                    reference_period=stats["reference_period"],
+                    sale_sources=sorted({sale["source"] for sale in sales}), price_basis="completed_sale_records",
+                    quote_basis=ocr["quote_basis"])
             types = [kind for kind in candidate.get("event_types", []) if kind != "market_shift"]
             if not types:
                 continue

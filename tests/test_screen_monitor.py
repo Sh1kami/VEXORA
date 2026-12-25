@@ -2,6 +2,7 @@ import io
 import json
 import struct
 import sqlite3
+from contextlib import closing
 import tempfile
 import threading
 import unittest
@@ -62,7 +63,7 @@ class ScreenTests(unittest.TestCase):
 
     def test_existing_listing_migration_preserves_real_quantity(self):
         path=Path(self.tmp.name)/"legacy.db"
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             for migration in sorted(MIGRATIONS.glob("00[1-3]_*.sql")):
                 conn.executescript(migration.read_text(encoding="utf-8"))
                 conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES(?,?)",(int(migration.name[:3]),utc_now()))

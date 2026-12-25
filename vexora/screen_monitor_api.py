@@ -11,6 +11,7 @@ from .db import get_settings
 from .local_screen_alerts import LocalScreenAlerts, supported as local_alerts_supported
 from .screen_hotkeys import Hotkeys
 from .screen_monitor import MARKERS,TITLES,ScreenMonitor,WindowsPixels,PipeOCR,MAX_PIXELS,discover_game_titles
+from .vehicle_ocr import VEHICLE_MODES
 
 
 class ROI(BaseModel):
@@ -32,7 +33,7 @@ class Start(BaseModel):
     confirmed: StrictBool
     local_alerts: StrictBool = False
     tooltip: ROI | None = None
-    quote_mode: Literal["full_ask","unit_table"] = "full_ask"
+    quote_mode: Literal["full_ask","unit_table","vehicle_condition","vehicle_tuning","vehicle_prices"] = "full_ask"
 
 
 def attach_screen_monitor(app,database,config,notification_ticket=None,notification_callback=None,
@@ -85,6 +86,8 @@ def attach_screen_monitor(app,database,config,notification_ticket=None,notificat
     def validate(body):
         if config.demo or (sys.platform!="win32" and provider_factory is WindowsPixels):
             raise HTTPException(409,"Наблюдение доступно только локально в Windows")
+        if body.quote_mode in VEHICLE_MODES and (body.local_alerts or body.tooltip is not None):
+            raise HTTPException(422,"Наблюдение автомобиля показывает только видимые сведения, без уведомлений и подсказки продаж")
         if body.local_alerts and not local_alerts_supported():
             raise HTTPException(409,"Системные уведомления Windows недоступны")
         h,r = body.header,body.rows

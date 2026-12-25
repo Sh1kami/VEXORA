@@ -47,7 +47,7 @@ def serve(src, dst, recognize):
         mode = src.read(1)
         if not mode:
             return 0
-        if mode not in (b'H', b'R', b'D'):
+        if mode not in (b'H', b'R', b'D', b'V', b'T', b'P'):
             return 3
         size, = struct.unpack(">I", read_exact(src, 4))
         if not 0 < size <= MAX_BYTES:
@@ -73,13 +73,12 @@ def run_pipe_worker():
         import tesserocr
         with tesserocr.PyTessBaseAPI(path=str(models), lang="rus+eng",
                 psm=tesserocr.PSM.SINGLE_BLOCK, oem=tesserocr.OEM.LSTM_ONLY) as api:
-            def recognize(mode, data):
-                with Image.open(io.BytesIO(data)) as image:
-                    if image.format != "PNG" or image.mode != "L" or image.width*image.height > MAX_PIXELS:
-                        raise ValueError("image")
-                    api.SetPageSegMode(tesserocr.PSM.SINGLE_LINE if mode == b'H' else tesserocr.PSM.SPARSE_TEXT if mode == b'D' else tesserocr.PSM.SINGLE_BLOCK)
-                    api.SetImage(image)
-                    api.Recognize(timeout=5000)
+            def read_image(image, psm, *, line_boxes=False, word_boxes=False):
+                api.SetPageSegMode(psm)
+                api.SetImage(image)
+                try:
+                    if not api.Recognize(timeout=5000):
+                        return []
                     it = api.GetIterator()
                     result = []
                     if it is not None:
@@ -90,21 +89,47 @@ def run_pipe_worker():
                             if current is None:
                                 current = {"text": (it.GetUTF8Text(line) or "").strip(),
                                            "confidence": it.Confidence(line), "min_word_confidence": 100.0}
-                            if mode == b'D':
+                            score = it.Confidence(word)
+                            if line_boxes:
                                 if "box" not in current:
                                     current["box"] = it.BoundingBox(line)
                                     current["words"] = []
-                                current["words"].append({"text":(it.GetUTF8Text(word) or "").strip(),
-                                                         "confidence":it.Confidence(word)})
-                            current["min_word_confidence"] = min(current["min_word_confidence"], it.Confidence(word))
+                                entry={"text":(it.GetUTF8Text(word) or "").strip(),"confidence":score}
+                                if word_boxes:entry["box"]=it.BoundingBox(word)
+                                current["words"].append(entry)
+                            current["min_word_confidence"] = min(current["min_word_confidence"], score)
                             if it.IsAtFinalElement(line, word):
                                 if current["text"]:
                                     result.append(current)
                                 current = None
                             if not it.Next(word):
                                 break
-                    api.Clear()
                     return result
+                except RuntimeError as error:
+                    if str(error)=="No text returned":
+                        return []
+                    raise
+                finally:
+                    api.Clear()
+
+            def recognize(mode, data):
+                with Image.open(io.BytesIO(data)) as image:
+                    if image.format != "PNG" or image.mode != "L" or image.width*image.height > MAX_PIXELS:
+                        raise ValueError("image")
+                    if mode in (b'V', b'T', b'P'):
+                        from .vehicle_ocr import recognize_vehicle
+                        # Bounded, in-memory crops of the exact selected pixels.
+                        # The parent pipe deadline covers this entire multi-pass
+                        # operation; only typed preview data leaves the worker.
+                        initial=read_image(image,tesserocr.PSM.SPARSE_TEXT,line_boxes=True,word_boxes=True)
+                        def read_cell(crop,kind):
+                            psm=tesserocr.PSM.SINGLE_CHAR if kind=="char" else tesserocr.PSM.SINGLE_LINE
+                            return read_image(crop,psm,line_boxes=True,word_boxes=True)
+                        kind={b'V':"vehicle_condition",b'T':"vehicle_tuning",b'P':"vehicle_prices"}[mode]
+                        evidence=recognize_vehicle(image,initial,read_cell,kind)
+                        return [evidence] if evidence else []
+                    psm=tesserocr.PSM.SINGLE_LINE if mode == b'H' else tesserocr.PSM.SPARSE_TEXT if mode == b'D' else tesserocr.PSM.SINGLE_BLOCK
+                    return read_image(image,psm,line_boxes=mode==b'D')
             return serve(stream("stdin"), stream("stdout"), recognize)
     except Exception:
         return 3

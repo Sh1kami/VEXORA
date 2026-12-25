@@ -20,6 +20,7 @@ from .db import DataError, get_settings, ingest, utc_now
 from .monitor import evaluate_watchlist, _as_time
 from .ocr_import import OCR_LOCK, _kill_worker, _worker_environment, normalized_name, parse_text, _price
 from .screen_ocr_worker import MAX_BYTES, MAX_PIXELS, MAX_REPLY, read_exact
+from .vehicle_ocr import VEHICLE_MODES, merge_vehicle_evidence
 
 SOURCE = "manual:screen-monitor"
 TITLES = ("Grand Theft Auto V", "Grand Theft Auto V Legacy", "Grand Theft Auto V Enhanced", "RAGE Multiplayer", "RAGE MP", "Majestic RP")
@@ -425,7 +426,7 @@ class ScreenMonitor:
             if self.thread and self.thread.is_alive():
                 raise RuntimeError("already running")
             self.event = threading.Event()
-            self.info = dict(state="waiting",reason="Ожидание окна игры",count=0,observed_at=None,config=cfg,local_alerts_available=True,tooltip_evidence=None,recognized_quotes=[])
+            self.info = dict(state="waiting",reason="Ожидание окна игры",count=0,observed_at=None,config=cfg,local_alerts_available=True,tooltip_evidence=None,recognized_quotes=[],vehicle_evidence=None)
             self.thread = threading.Thread(target=self.run,args=(cfg,self.event),daemon=True)
             self.thread.start()
 
@@ -448,11 +449,13 @@ class ScreenMonitor:
         last_header = last_rows = last_tooltip = None
         tooltip_evidence = None
         previous = {}
+        previous_vehicle = None
+        vehicle_mode=cfg.get("quote_mode") in VEHICLE_MODES
         previous_time = last_ocr = 0
         start = time.monotonic()
         try:
             pixels = self.provider()
-            if cfg.get("local_alerts") and self.local_notifier_factory:
+            if not vehicle_mode and cfg.get("local_alerts") and self.local_notifier_factory:
                 try:
                     notifier = self.local_notifier_factory()
                 except (OSError,RuntimeError,ImportError):
@@ -460,7 +463,7 @@ class ScreenMonitor:
             while not event.is_set():
                 with self.db.session() as conn:
                     settings = get_settings(conn)
-                    catalog = read_catalog(conn,cfg["server"])
+                    catalog = [] if vehicle_mode else read_catalog(conn,cfg["server"])
                 if not settings["monitor_enabled"] or settings["server"] != cfg["server"]:
                     reason = "Настройки сервера или мониторинга изменились"
                     break
@@ -493,10 +496,10 @@ class ScreenMonitor:
                 self.update(state="running",reason="Только видимые пиксели")
                 rows = pixels.capture(window,cfg["rows"],cfg["title"])
                 if not rows:
-                    reason = "Область цен больше не видна"
+                    reason = "Выбранная область больше не видна"
                     break
                 stamp = utc_now()
-                if cfg.get("tooltip"):
+                if not vehicle_mode and cfg.get("tooltip"):
                     tooltip = pixels.capture(window,cfg["tooltip"],cfg["title"])
                     if tooltip:
                         tooltip_digest = hashlib.sha256(tooltip).digest()
@@ -517,7 +520,32 @@ class ScreenMonitor:
                         self.update(tooltip_evidence=tooltip_evidence)
                 digest = hashlib.sha256(rows).digest()
                 now = time.monotonic()
-                if digest == last_rows and (not previous or self.info["count"] > 0) and now-last_ocr < 30:
+                if not vehicle_mode and digest == last_rows and (not previous or self.info["count"] > 0) and now-last_ocr < 30:
+                    event.wait(cfg["interval"])
+                    continue
+                if vehicle_mode:
+                    # Only the selected visible vehicle panel, never listings,
+                    # sale/valuation data or local/Telegram alerts. Observe two
+                    # frames and keep positional/unknown evidence in memory.
+                    if digest==last_rows and self.info.get("vehicle_evidence") and now-last_ocr<30:
+                        event.wait(cfg["interval"])
+                        continue
+                    mode={"vehicle_condition":b'V',"vehicle_tuning":b'T',"vehicle_prices":b'P'}[cfg["quote_mode"]]
+                    result=worker.read(mode,scale_ocr_image(rows))
+                    current_vehicle=result[0] if len(result)==1 and isinstance(result[0],dict) else None
+                    if event.is_set() or pixels.foreground(cfg["title"]) != window:
+                        reason="Окно игры изменилось"
+                        break
+                    check=pixels.capture(window,cfg["header"],cfg["title"])
+                    if not check or hashlib.sha256(check).digest()!=last_header:
+                        reason="Заголовок изменился во время распознавания"
+                        break
+                    evidence=merge_vehicle_evidence(previous_vehicle,current_vehicle) if now-previous_time<=60 else None
+                    if evidence:
+                        evidence["observed_at"]=stamp
+                    self.update(vehicle_evidence=evidence,count=1 if evidence else 0,
+                                observed_at=stamp if evidence else None)
+                    previous_vehicle,previous_time,last_rows,last_ocr=current_vehicle,now,digest,now
                     event.wait(cfg["interval"])
                     continue
                 unit_table=cfg.get("quote_mode")=="unit_table"

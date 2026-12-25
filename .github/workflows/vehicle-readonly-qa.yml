@@ -1,0 +1,53 @@
+name: VEXORA vehicle read-only isolated native QA
+
+on:
+  push:
+    branches: ['preview/vehicle-readonly-qa']
+permissions:
+  contents: read
+concurrency:
+  group: vexora-vehicle-readonly-qa
+  cancel-in-progress: false
+jobs:
+  windows-vehicle:
+    if: github.repository == 'Sh1kami/VEXORA' && github.ref == 'refs/heads/preview/vehicle-readonly-qa'
+    runs-on: windows-2025
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+      - name: Verified reviewed source, locked dependencies, native/browser/packaged vehicle read-only QA
+        id: build
+        env:
+          GH_TOKEN: ''
+          GITHUB_TOKEN: ''
+          VEXORA_API_TOKEN: ''
+          VEXORA_TELEGRAM_TOKEN: ''
+          NEXORA_GOOGLE_CLIENT_ID: ''
+          NEXORA_GOOGLE_DESKTOP_SECRET: ''
+          NEXORA_UPDATE_SIGNING_KEY: ''
+        run: |
+          $stage=Join-Path $env:RUNNER_TEMP 'vexora-vehicle-readonly-qa'
+          python scripts/prepare-vehicle-readonly-qa.py --source . --lock scripts/vehicle-readonly-qa-lock.json --stage $stage
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $proof=Join-Path $stage 'verified-vehicle-sidecar.json'
+          if (-not (Test-Path -LiteralPath $proof -PathType Leaf)) { throw 'Missing verified frozen vehicle proof' }
+          "proof=$proof" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vexora-vehicle-readonly-native-qa-proof-only
+          path: ${{ steps.build.outputs.proof }}
+          if-no-files-found: error
+          retention-days: 7
